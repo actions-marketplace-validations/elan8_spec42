@@ -1521,7 +1521,172 @@ impl ReferenceKind {
                 | Self::Redefinition
                 | Self::References
                 | Self::Crosses
+                | Self::SatisfySource
         )
+    }
+}
+
+/// Unit evidence used by the folding algebra. The authored spelling travels separately.
+///
+/// A unit is one resolved unit (`m`), or a product of resolved units with integer exponents
+/// (`m^2`, `m/s`) that a multiplication or division of quantities produces. Units are identified,
+/// not converted: `m` and `mm` stay different units, so a product only combines the units it is
+/// given.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct QuantityUnit {
+    pub(crate) text: String,
+    pub(crate) binding: QuantityUnitBinding,
+    /// The factors of a product unit, sorted by declaration. Empty for a single unit, whose
+    /// `binding` carries it.
+    pub(crate) product: Vec<UnitFactor>,
+}
+
+/// One resolved unit raised to a non-zero integer power, with its authored spelling.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UnitFactor {
+    pub(crate) unit: DeclarationId,
+    pub(crate) exponent: i32,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuantityUnitBinding {
+    Authored { offset: usize, len: usize },
+    Resolved(DeclarationId),
+    Unsupported,
+}
+
+/// The unit of a product or quotient of two quantities.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CombinedUnit {
+    /// Every unit cancelled: the result is a plain number.
+    Dimensionless,
+    Unit(QuantityUnit),
+}
+
+impl QuantityUnit {
+    /// A single resolved unit.
+    pub(crate) fn single(text: String, unit: DeclarationId) -> Self {
+        Self {
+            text,
+            binding: QuantityUnitBinding::Resolved(unit),
+            product: Vec::new(),
+        }
+    }
+
+    /// The identity of a single resolved unit; a product has none.
+    pub(crate) fn identity(&self) -> Option<DeclarationId> {
+        match self.binding {
+            QuantityUnitBinding::Resolved(id) => Some(id),
+            QuantityUnitBinding::Authored { .. } | QuantityUnitBinding::Unsupported => None,
+        }
+    }
+
+    /// The unit as resolved factors, or `None` when any part of it is unresolved.
+    pub(crate) fn factors(&self) -> Option<Vec<UnitFactor>> {
+        if !self.product.is_empty() {
+            return Some(self.product.clone());
+        }
+        self.identity().map(|unit| {
+            vec![UnitFactor {
+                unit,
+                exponent: 1,
+                text: self.text.clone(),
+            }]
+        })
+    }
+
+    pub(crate) fn same_unit(&self, other: &Self) -> bool {
+        match (self.factors(), other.factors()) {
+            (Some(left), Some(right)) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(&right)
+                        .all(|(l, r)| l.unit == r.unit && l.exponent == r.exponent)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this unit is resolved, alone or as a product.
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.factors().is_some()
+    }
+
+    /// The unit of `self * other` (`divide` false) or `self / other` (`divide` true), or `None`
+    /// when either unit is unresolved.
+    pub(crate) fn combined(&self, other: &Self, divide: bool) -> Option<CombinedUnit> {
+        let mut factors = self.factors()?;
+        for factor in other.factors()? {
+            let exponent = if divide {
+                -factor.exponent
+            } else {
+                factor.exponent
+            };
+            match factors.iter_mut().find(|known| known.unit == factor.unit) {
+                Some(known) => known.exponent += exponent,
+                None => factors.push(UnitFactor { exponent, ..factor }),
+            }
+        }
+        Some(Self::from_factors(factors))
+    }
+
+    /// The unit `1 / self`, or `None` when it is unresolved.
+    pub(crate) fn inverse(&self) -> Option<CombinedUnit> {
+        let factors = self
+            .factors()?
+            .into_iter()
+            .map(|factor| UnitFactor {
+                exponent: -factor.exponent,
+                ..factor
+            })
+            .collect();
+        Some(Self::from_factors(factors))
+    }
+
+    fn from_factors(mut factors: Vec<UnitFactor>) -> CombinedUnit {
+        factors.retain(|factor| factor.exponent != 0);
+        factors.sort_by_key(|factor| factor.unit);
+        match factors.as_slice() {
+            [] => CombinedUnit::Dimensionless,
+            [only] if only.exponent == 1 => {
+                CombinedUnit::Unit(Self::single(only.text.clone(), only.unit))
+            }
+            _ => CombinedUnit::Unit(Self {
+                text: render_unit(&factors),
+                binding: QuantityUnitBinding::Unsupported,
+                product: factors,
+            }),
+        }
+    }
+}
+
+/// The spelling of a product unit: `m^2`, `m/s`, `kg*m/s^2`, `1/s`.
+fn render_unit(factors: &[UnitFactor]) -> String {
+    let part = |factor: &UnitFactor| match factor.exponent.abs() {
+        1 => factor.text.clone(),
+        power => format!("{}^{power}", factor.text),
+    };
+    let numerator: Vec<String> = factors
+        .iter()
+        .filter(|factor| factor.exponent > 0)
+        .map(part)
+        .collect();
+    let denominator: Vec<String> = factors
+        .iter()
+        .filter(|factor| factor.exponent < 0)
+        .map(part)
+        .collect();
+    let top = if numerator.is_empty() {
+        "1".to_owned()
+    } else {
+        numerator.join("*")
+    };
+    match denominator.as_slice() {
+        [] => top,
+        [only] => format!("{top}/{only}"),
+        many => format!("{top}/({})", many.join("*")),
     }
 }
 
@@ -1544,23 +1709,8 @@ pub(crate) enum EvaluatedValue {
     /// LiteralString`). Only equality comparison (`==`/`!=`, see `fold_literal_comparison`) is
     /// folded for strings; `Lt`/`Le`/`Gt`/`Ge` are out of scope (no lexicographic ordering).
     String(String),
-    /// A genuinely computed constant quantity-with-unit result: a literal leaf carrying both a
-    /// numeric magnitude and an authored unit token, e.g. `0[kg]`, `27316/100[K]`'s numerator
-    /// literal `27316[K]`... (`Expression::LiteralWithUnit`, see `quantity_unit_text`). The unit is
-    /// stored as the raw authored token text (`kg`, `SI::s`, `m/s^2`), never as a resolved
-    /// declaration reference: the parser hands the bracketed text to this layer as an opaque
-    /// string (`Expression::Unit(String)`), not a `QualifiedReferenceId` that lexical lookup could
-    /// resolve (units may contain operators like `/`/`^`, so they are deliberately not qualified
-    /// references upstream either). The magnitude is boxed so it stays exactly the `Boolean`/
-    /// `Integer`/`Real`/`String` variant the wrapped literal would have folded to on its own --
-    /// this is a widen, not a new numeric type, matching the minimal-but-honest posture of not
-    /// fabricating a richer "physical quantity" concept the semantic model does not
-    /// anticipates. `fold_literal_comparison`/`fold_arithmetic`/`fold_unary` do not special-case
-    /// this variant: their generic numeric-widening fallback (`as_f64`) does not match it, so any
-    /// Same-unit addition/subtraction and numeric scaling preserve the unit spelling. Operations
-    /// needing conversion or dimensional algebra fail explicitly instead of reporting a
-    /// constant operand as nonconstant.
-    Quantity(Box<EvaluatedValue>, String),
+    /// A numeric magnitude with its measurement unit and display spelling.
+    Quantity(Box<EvaluatedValue>, QuantityUnit),
     /// A constant quantity operation needs unsupported conversion or dimensional algebra.
     UnsupportedUnitOperation,
     /// Evaluation did not run for this expression. Reserved for a future evaluation-policy gate;

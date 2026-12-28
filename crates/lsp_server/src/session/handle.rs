@@ -54,6 +54,7 @@ mod publication_tests {
                 >= phases.resolve + phases.evaluation + phases.indexing + phases.diagnostics
         );
         assert!(report.construction >= phases.parse + phases.lowering + phases.resolution);
+        // One document, so its checks cannot overlap another document's.
         assert!(phases.diagnostics >= phases.namespace_checks);
         let snapshot = handle.snapshot();
         assert!(!snapshot.session.is_publication_current(&previous));
@@ -2221,6 +2222,14 @@ impl WorkspaceHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn mutate_for_test(
+        &self,
+        f: impl FnOnce(&mut ServerState) + Send + 'static,
+    ) -> Result<(), MutatePanicked> {
+        self.actor.mutate(f).await
+    }
+
+    #[cfg(test)]
     async fn rebuild_with_preparer(
         &self,
         prepare: impl FnOnce(Arc<ServerState>) -> Result<PreparedInputs, PublicationBuildFailure>
@@ -2664,7 +2673,8 @@ impl WorkspaceHandle {
                         if let Some(entry) = s.index.get_mut(&uri) {
                             entry.admitted_to_publication = true;
                         }
-                        s.recovery_search_symbols.retain(|symbol| symbol.uri != uri);
+                        Arc::make_mut(&mut s.recovery_search_symbols)
+                            .retain(|symbol| symbol.uri != uri);
                     }
                     if !open && !configured_library {
                         // The removed library stayed admitted solely for this editor interval.
@@ -2707,8 +2717,7 @@ impl WorkspaceHandle {
                         .get_mut(&uri)
                         .expect("stored source")
                         .open_editor(Some(version));
-                    state
-                        .recovery_search_symbols
+                    Arc::make_mut(&mut state.recovery_search_symbols)
                         .retain(|symbol| symbol.uri != uri);
                 }
                 state.semantic_revision = state.semantic_revision.wrapping_add(1);

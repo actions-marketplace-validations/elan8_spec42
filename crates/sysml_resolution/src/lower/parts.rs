@@ -449,16 +449,21 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
-        for relationship in [
-            &node.value.references,
-            &node.value.crosses,
-            &node.value.intersects,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(relationship) = &node.value.intersects {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::Crosses,
+            &node.value.crosses,
+        )?;
         if let PartUsageBody::Brace { elements, .. } = &node.value.body {
             for element in elements {
                 self.lower_part_usage_body_element(
@@ -509,8 +514,17 @@ impl SemanticModelBuilder {
         element: &Node<PartUsageBodyElement>,
     ) -> Result<(), ConstructionError> {
         match &element.value {
+            PartUsageBodyElement::Dependency(node) => {
+                self.lower_dependency(document, Some(owner), node)?;
+            }
             PartUsageBodyElement::ExtendedDefinition(node) => {
                 self.lower_extended_definition(document, Some(owner), node)?;
+            }
+            PartUsageBodyElement::Package(node) => {
+                self.lower_package(document, Some(owner), node)?
+            }
+            PartUsageBodyElement::LibraryPackage(node) => {
+                self.lower_library_package(document, Some(owner), node)?
             }
             PartUsageBodyElement::Error(error) => {
                 self.push_recovery(document, error.span);
@@ -942,11 +956,12 @@ impl SemanticModelBuilder {
             Visibility::Default,
             node.span,
         )?;
-        self.declaration_facts[owner.index()].cross_feature_projection =
-            Some(super::facts::CrossFeatureProjection {
-                cross_feature: declaration,
-                owned_cross_feature: declaration,
-            });
+        self.declaration_facts[owner.index()]
+            .rare_mut()
+            .cross_feature_projection = Some(super::facts::CrossFeatureProjection {
+            cross_feature: declaration,
+            owned_cross_feature: declaration,
+        });
         let variation = matches!(
             node.value
                 .prefix
@@ -1012,12 +1027,18 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
-        if let Some(relationship) = &node.value.references {
-            self.lower_subsetting_relationship(document, declaration, relationship)?;
-        }
-        if let Some(relationship) = &node.value.crosses {
-            self.lower_subsetting_relationship(document, declaration, relationship)?;
-        }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::Crosses,
+            &node.value.crosses,
+        )?;
         if let Some(relationship) = &node.value.intersects {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
@@ -1142,6 +1163,9 @@ impl SemanticModelBuilder {
         element: &Node<AttributeBodyElement>,
     ) -> Result<(), ConstructionError> {
         match &element.value {
+            AttributeBodyElement::Dependency(node) => {
+                self.lower_dependency(document, Some(owner), node)?;
+            }
             AttributeBodyElement::ExtendedDefinition(node) => {
                 self.lower_extended_definition(document, Some(owner), node)?;
             }
@@ -1192,6 +1216,15 @@ impl SemanticModelBuilder {
             AttributeBodyElement::ItemUsage(item_usage) => {
                 self.lower_item_usage(document, Some(owner), item_usage)?;
             }
+            AttributeBodyElement::RequirementUsage(requirement_usage) => {
+                self.lower_requirement_usage(document, Some(owner), requirement_usage)?;
+            }
+            AttributeBodyElement::ConcernUsage(concern_usage) => {
+                self.lower_concern_usage(document, Some(owner), concern_usage)?;
+            }
+            AttributeBodyElement::Satisfy(node) => {
+                self.lower_satisfy(document, owner, UnsupportedFamily::AttributeMember, node)?;
+            }
             AttributeBodyElement::AssertConstraint(node) => {
                 self.lower_assert_constraint_member(document, owner, node)?
             }
@@ -1220,7 +1253,12 @@ impl SemanticModelBuilder {
                 self.lower_kerml_classifier_decl(document, Some(owner), node)?;
             }
             AttributeBodyElement::KermlConnector(node) => {
-                self.lower_kerml_connector_member(document, owner, node)?;
+                self.lower_kerml_connector_member(
+                    document,
+                    owner,
+                    UnsupportedFamily::AttributeMember,
+                    node,
+                )?;
             }
             AttributeBodyElement::KermlFeature(node) => self.lower_kerml_feature_member(
                 document,
@@ -1388,6 +1426,12 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.typing {
             self.lower_typing_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
         // `Usage`'s `ValuePart` (`enum size : SizeChoice = SizeChoice::small;`).
         if let Some(feature_value) = &node.value.value {
             self.record_feature_value(document, declaration, feature_value)?;
@@ -1408,6 +1452,8 @@ impl SemanticModelBuilder {
     ) -> Result<(), ConstructionError> {
         let name = self.intern_declaration_name(document, node.value.identification.name)?;
         let short_name = self.intern_short_name(document, node.identification.short_name)?;
+        let (is_abstract, variation) =
+            definition_prefix_node_modifiers(node.value.definition_prefix.as_ref());
         let declaration = self.push_typed_declaration(
             document,
             owner,
@@ -1417,6 +1463,8 @@ impl SemanticModelBuilder {
             DeclarationFacts {
                 short_name,
                 modifiers: DeclarationModifiers {
+                    is_abstract,
+                    variation,
                     individual: node.value.is_individual,
                     ..DeclarationModifiers::default()
                 },
@@ -1561,6 +1609,12 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
         self.lower_attribute_body(document, declaration, &node.value.body)
     }
 
@@ -1764,6 +1818,11 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        // A subsetting that accompanies a typing, in either order (`return y : Real :> base =
+        // …;`). A lone `return y :> base` is the `is_subsetting` form above.
+        if let Some(relationship) = &node.value.subsets {
+            self.lower_subsetting_relationship(document, declaration, relationship)?;
+        }
         if let Some(feature_value) = &node.value.value {
             let endpoints = self.record_feature_value(document, declaration, feature_value)?;
             let expression = feature_value.value.expression.clone();
@@ -1959,8 +2018,17 @@ impl SemanticModelBuilder {
         element: &Node<OccurrenceBodyElement>,
     ) -> Result<(), ConstructionError> {
         match &element.value {
+            OccurrenceBodyElement::Dependency(node) => {
+                self.lower_dependency(document, Some(owner), node)?;
+            }
             OccurrenceBodyElement::ExtendedDefinition(node) => {
                 self.lower_extended_definition(document, Some(owner), node)?;
+            }
+            OccurrenceBodyElement::Package(node) => {
+                self.lower_package(document, Some(owner), node)?
+            }
+            OccurrenceBodyElement::LibraryPackage(node) => {
+                self.lower_library_package(document, Some(owner), node)?
             }
             OccurrenceBodyElement::ExtendedUsage(node) => {
                 self.lower_extended_end_usage(document, owner, node)?;
@@ -2029,6 +2097,12 @@ impl SemanticModelBuilder {
                     node,
                 )?;
             }
+            OccurrenceBodyElement::RequirementUsage(requirement_usage) => {
+                self.lower_requirement_usage(document, Some(owner), requirement_usage)?;
+            }
+            OccurrenceBodyElement::ConcernUsage(concern_usage) => {
+                self.lower_concern_usage(document, Some(owner), concern_usage)?;
+            }
             OccurrenceBodyElement::Allocate(node) => {
                 self.lower_allocate(
                     document,
@@ -2064,11 +2138,9 @@ impl SemanticModelBuilder {
     /// structured `TypingRelationship`, but does carry an independent `type_is_conjugated` flag
     /// (mirrored as an explicit `RelationshipFlags::conjugated` fact on the pushed `FeatureTyping`
     /// reference, the same convention `lower_typing_relationship` uses for `PortUsage`). Individual/
-    /// event/portion-of-life prefixes (`individual`/`then`/`event`/`ref`/`abstract`/`constant`,
-    /// `portion_kind`) and the `event path` occurrence-reference shorthand are explicitly out of
-    /// scope -- only the ordinary declaration/typing/subsetting shape is lowered. Owned members
-    /// lower through the shared `lower_occurrence_body_element` (both def and usage share
-    /// `OccurrenceBodyElement`).
+    /// event/portion-of-life prefixes retain their occurrence facts. The `event path` shorthand
+    /// owns a ReferenceSubsetting to the referenced occurrence. Owned members use the shared
+    /// `lower_occurrence_body_element` dispatcher.
     pub(crate) fn lower_occurrence_usage(
         &mut self,
         document: DocumentIdx,
@@ -2141,12 +2213,35 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
-        if let Some(relationship) = &node.value.references {
-            self.lower_subsetting_relationship(document, declaration, relationship)?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
+        if let Some(target) = node.value.occurrence_reference {
+            let span = self.documents[document.index()]
+                .parsed
+                .qualified_reference(target)
+                .ok_or(ConstructionError::InvalidParserReference)?
+                .metadata
+                .span;
+            self.push_reference(PendingReference {
+                source: declaration,
+                kind: ReferenceKind::References,
+                document,
+                local: target,
+                flags: RelationshipFlags::default(),
+                span,
+                import: None,
+            })?;
         }
-        if let Some(relationship) = &node.value.crosses {
-            self.lower_subsetting_relationship(document, declaration, relationship)?;
-        }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::Crosses,
+            &node.value.crosses,
+        )?;
         if let Some(relationship) = &node.value.intersects {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }

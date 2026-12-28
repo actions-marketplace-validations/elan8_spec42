@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use crate::{SourceLocation, SymbolId, TextId};
+use crate::{SourceLocation, SymbolId, TextId, TextRange};
 
 pub use sysml_contract::EvaluationFailure;
 
@@ -29,13 +29,62 @@ pub enum EvaluatedScalar {
     String(Box<str>),
     /// A magnitude with an authored unit token, e.g. `10 [kg]`.
     ///
-    /// The unit is the raw authored text (`kg`, `SI::s`, `m/s^2`), never a resolved declaration:
-    /// units may contain operators, so the parser hands them over as opaque text rather than as a
-    /// qualified reference, and this layer does not invent a resolution the parser cannot support.
+    /// The unit field retains the authored spelling for display. Quantity operations use the
+    /// resolved declaration when one was established by unit resolution.
     Quantity {
         magnitude: Box<EvaluatedScalar>,
         unit: Box<str>,
     },
+}
+
+impl EvaluatedScalar {
+    /// The value as a person reads it, wherever Spec42 shows one: a Real rounded to 12
+    /// significant digits, so binary floating-point residue (`0.1 + 0.2`) reads as the decimal it
+    /// stands for, with `.0` kept on a whole number so it is not taken for an Integer; a String as
+    /// a SysML string literal; a quantity with its authored unit.
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Boolean(value) => value.to_string(),
+            Self::Integer(value) => value.to_string(),
+            Self::Real(value) => real_display_text(*value),
+            Self::String(value) => string_display_text(value),
+            Self::Quantity { magnitude, unit } => {
+                format!("{} [{unit}]", magnitude.display_text())
+            }
+        }
+    }
+}
+
+fn real_display_text(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let rounded = format!("{value:.11e}").parse::<f64>().unwrap_or(value);
+    let text = rounded.to_string();
+    if text.contains(['.', 'e']) {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
+fn string_display_text(value: &str) -> String {
+    let mut text = String::with_capacity(value.len() + 2);
+    text.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\t' => text.push_str("\\t"),
+            '\r' => text.push_str("\\r"),
+            '\u{8}' => text.push_str("\\b"),
+            '\u{c}' => text.push_str("\\f"),
+            other => text.push(other),
+        }
+    }
+    text.push('"');
+    text
 }
 
 /// What evaluation produced for one element.
@@ -185,6 +234,10 @@ pub struct AuthoredUnit {
 pub struct ElementEvaluation {
     pub element: SymbolId,
     pub state: EvaluationState,
+    /// The resolved unit carried by a quantity result, including quantities read from operands.
+    pub resolved_unit: Option<SymbolId>,
+    /// The authored feature-value clause in the element's document, if it has one.
+    pub authored_value_range: Option<TextRange>,
     /// The unit tokens authored in this element's expression, in authored order.
     ///
     /// Empty for an expression with no unit token. A consumer reading a value's unit reads the
@@ -277,4 +330,30 @@ pub enum EvaluationPolicy {
     /// Publish resolution only; every element with an expression reports
     /// [`EvaluationState::NotRun`].
     Skip,
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::EvaluatedScalar;
+
+    #[test]
+    fn a_value_reads_as_a_person_writes_it() {
+        assert_eq!(EvaluatedScalar::Real(0.1 + 0.2).display_text(), "0.3");
+        assert_eq!(EvaluatedScalar::Real(5.0).display_text(), "5.0");
+        assert_eq!(EvaluatedScalar::Real(-1.25).display_text(), "-1.25");
+        assert_eq!(EvaluatedScalar::Integer(-4).display_text(), "-4");
+        assert_eq!(EvaluatedScalar::Boolean(true).display_text(), "true");
+        assert_eq!(
+            EvaluatedScalar::String("a\t\"b\"".into()).display_text(),
+            "\"a\\t\\\"b\\\"\""
+        );
+        assert_eq!(
+            EvaluatedScalar::Quantity {
+                magnitude: Box::new(EvaluatedScalar::Real(2.0)),
+                unit: "kg".into(),
+            }
+            .display_text(),
+            "2.0 [kg]"
+        );
+    }
 }

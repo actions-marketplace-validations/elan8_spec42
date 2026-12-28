@@ -101,10 +101,28 @@ pub(crate) struct RuntimeConfig {
     /// Opt-in semantic-token merge traces (`spec42.semanticTokens.debug`).
     pub(crate) semantic_tokens_debug: bool,
     pub(crate) semantic_tokens_refresh_supported: bool,
+    pub(crate) inlay_hints: Arc<std::sync::Mutex<InlayHintSettings>>,
+    pub(crate) inlay_hint_refresh_supported: bool,
     /// Development-only: include library paths in the debounced workspace-wide diagnostics
     /// sweep. See `spec42.development.diagnoseLibraryPaths` and
     /// `publish_workspace_diagnostics`'s comment.
     pub(crate) diagnose_library_paths: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct InlayHintSettings {
+    pub(crate) evaluated_values: bool,
+    pub(crate) implicit_types: bool,
+}
+
+impl Default for InlayHintSettings {
+    fn default() -> Self {
+        Self {
+            evaluated_values: true,
+            implicit_types: true,
+        }
+    }
 }
 
 /// The server's live workspace state — managed exclusively by a single
@@ -137,9 +155,9 @@ pub(crate) struct ServerState {
     pub(crate) published_index: Arc<std::collections::HashMap<Url, IndexEntry>>,
     pub(crate) published_library_paths: Arc<[Url]>,
     /// Presentation projection derived only from `session.current()` at the admission barrier.
-    pub(crate) semantic_symbols: Vec<SymbolEntry>,
+    pub(crate) semantic_symbols: Arc<[SymbolEntry]>,
     /// Parser-recovery search entries for documents deliberately excluded from publication.
-    pub(crate) recovery_search_symbols: Vec<SymbolEntry>,
+    pub(crate) recovery_search_symbols: Arc<Vec<SymbolEntry>>,
     /// Last explicitly observed construction failure. The last good model remains readable.
     pub(crate) publication_failure: Option<Arc<PublicationBuildFailure>>,
 }
@@ -185,8 +203,8 @@ impl ServerState {
             index: std::collections::HashMap::new(),
             published_index: Arc::default(),
             published_library_paths: Arc::default(),
-            semantic_symbols: Vec::new(),
-            recovery_search_symbols: Vec::new(),
+            semantic_symbols: Arc::from([]),
+            recovery_search_symbols: Arc::default(),
             publication_failure: None,
         }
     }
@@ -264,7 +282,7 @@ impl DocumentStore for ServerState {
         &mut self.index
     }
     fn recovery_search_symbols_mut(&mut self) -> &mut Vec<SymbolEntry> {
-        &mut self.recovery_search_symbols
+        Arc::make_mut(&mut self.recovery_search_symbols)
     }
     fn services(&self) -> &Services {
         &self.services
@@ -377,7 +395,7 @@ pub(crate) fn refresh_symbol_table_from_publication(state: &mut ServerState) {
     for uri in uris {
         symbols.extend(crate::language::symbol_entries_for_uri(&model, &uri));
     }
-    state.semantic_symbols = symbols;
+    state.semantic_symbols = Arc::from(symbols);
 }
 
 pub(crate) fn supports_semantic_queries(lifecycle: SessionLifecycle) -> bool {

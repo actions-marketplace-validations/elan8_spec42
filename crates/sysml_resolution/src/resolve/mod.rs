@@ -1,5 +1,6 @@
 //! Phase 3: name resolution, run to convergence under an explicit bound.
 
+pub(crate) mod components;
 pub(crate) mod constructor_features;
 pub(crate) mod effective_types;
 pub(crate) mod end_features;
@@ -405,6 +406,11 @@ pub(crate) fn resolve_dense_with_limit<R: ResolutionReferenceFact>(
                     | ReferenceKind::Crosses
                     | ReferenceKind::Intersects
                     | ReferenceKind::FeatureInverting
+                    // A satisfy usage reference-subsets the requirement it satisfies, so its
+                    // members are inherited by the usage's body: `satisfy R by x { requirement
+                    // r :>> r { ... } }` redefines the nested `r` of `R`. The redefinition can
+                    // only resolve once this edge has settled, so it joins this fixed point.
+                    | ReferenceKind::SatisfySource
             ) && !reference.flags().dotted)
                 .then_some(index)
         })
@@ -553,6 +559,8 @@ pub(crate) fn resolve_dense_with_limit<R: ResolutionReferenceFact>(
                     | ReferenceKind::ExplicitRelationshipEndpoint
                     | ReferenceKind::AllocateSource
                     | ReferenceKind::AllocateTarget
+                    | ReferenceKind::BindSource
+                    | ReferenceKind::BindTarget
             ) || (reference.kind() == ReferenceKind::Redefinition
                 && root_narrowing(reference).is_some())
                 || (reference.flags().dotted
@@ -1366,6 +1374,49 @@ pub(crate) fn resolve_dense_with_limit<R: ResolutionReferenceFact>(
         Box::default()
     };
 
+    // A qualified workspace reference names each qualifier segment, but publishes only its last
+    // target. Replay the traversal over the final scopes to learn what each prefix named, so a
+    // rename or a search for uses of `P` finds `P::Foo`. A settled library's references are left
+    // out: nothing edits a library, and its qualifiers are the bulk of the corpus.
+    let mut qualifier_paths = std::collections::BTreeMap::new();
+    for (index, reference) in references.iter().enumerate().skip(settled) {
+        if reference.flags().dotted
+            || reference.kind() == ReferenceKind::MemberAccessOperand
+            || matches!(outcomes[index], ResolutionStatus::NonConverged)
+            || paths
+                .get(reference.path())
+                .is_none_or(|(segments, _)| segments.len() < 2)
+        {
+            continue;
+        }
+        let mut hops = Vec::new();
+        resolve_reference_with_path(
+            declarations,
+            paths,
+            reference,
+            DeclarationDomain::Any,
+            ResolutionIndexes {
+                direct_names: &direct_names,
+                exported_names: &exported_names,
+                memberships: Some(&memberships),
+                effective_imports: Some(&effective_imports),
+                exported_imports: Some(&exported_imports),
+                inherited_names: Some(&inherited_names),
+            },
+            ResolutionScratch {
+                ambiguous_candidates: &mut ambiguous_candidates,
+                candidates: &mut candidates,
+                next_candidates: &mut next_candidates,
+                work: &mut work,
+            },
+            Some(&mut hops),
+        )?;
+        qualifier_paths.insert(
+            AuthoredReferenceId::from_index(index).map_err(|_| ResolutionError::Capacity)?,
+            hops.into_boxed_slice(),
+        );
+    }
+
     for (index, reference) in references.iter().enumerate() {
         // Every dotted reference is a feature chain whose per-hop outcomes are its chaining
         // features, so the path is published for each of them, seeded or not.
@@ -1430,9 +1481,10 @@ pub(crate) fn resolve_dense_with_limit<R: ResolutionReferenceFact>(
                 .into_iter()
                 .map(|(reference, path)| (reference, path.into_boxed_slice()))
                 .collect(),
+            qualifier_paths,
             outcomes: outcomes.into_boxed_slice(),
             ambiguous_candidates: ambiguous_candidates.into_boxed_slice(),
-            inherited_names,
+            inherited_names: std::sync::Arc::new(inherited_names),
             effective_names: effective_names.into_boxed_slice(),
             solver_status,
             implied_relationships,
@@ -1719,6 +1771,7 @@ fn build_specialization_ancestor_closures<R: ResolutionReferenceFact>(
                     | ReferenceKind::Redefinition
                     | ReferenceKind::References
                     | ReferenceKind::Crosses
+                    | ReferenceKind::SatisfySource
                     | ReferenceKind::MetadataAnnotation
                     | ReferenceKind::Conjugation
             )
@@ -1779,14 +1832,13 @@ fn build_ancestor_closures_for<R: ResolutionReferenceFact>(
             }
         }
     }
-    let mut direct_parents: Vec<std::collections::BTreeSet<DeclarationId>> =
-        vec![Default::default(); declarations.len()];
+    let mut direct_parents: Vec<Vec<DeclarationId>> = vec![Vec::new(); declarations.len()];
     if expand_alias_targets {
         for (source, target) in &alias_targets {
             direct_parents
                 .get_mut(source.index())
                 .ok_or(ResolutionError::InvalidStorage)?
-                .insert(*target);
+                .push(*target);
         }
     }
     for (index, reference) in references.iter().enumerate() {
@@ -1818,10 +1870,10 @@ fn build_ancestor_closures_for<R: ResolutionReferenceFact>(
                     .get(current.index())
                     .is_some_and(|declaration| declaration.kind != DeclarationKind::Alias)
                 {
-                    slot.insert(current);
+                    slot.push(current);
                 }
             } else {
-                slot.insert(target);
+                slot.push(target);
             }
         }
     }
@@ -1835,7 +1887,7 @@ fn build_ancestor_closures_for<R: ResolutionReferenceFact>(
         if relationship.target.index() >= declarations.len() {
             return Err(ResolutionError::InvalidStorage);
         }
-        slot.insert(relationship.target);
+        slot.push(relationship.target);
     }
 
     // A chain's effective types include its final chaining feature's types. These lookup
@@ -1845,60 +1897,76 @@ fn build_ancestor_closures_for<R: ResolutionReferenceFact>(
         direct_parents
             .get_mut(source.index())
             .ok_or(ResolutionError::InvalidStorage)?
-            .insert(*target);
+            .push(*target);
     }
 
-    let mut dependants = vec![Vec::new(); declarations.len()];
-    let mut closure = direct_parents.clone();
-    let mut queue = std::collections::VecDeque::new();
-    for (source, parents) in direct_parents.iter().enumerate() {
-        let source = DeclarationId::from_index(source).map_err(|_| ResolutionError::Capacity)?;
-        for parent in parents {
-            dependants
-                .get_mut(parent.index())
-                .ok_or(ResolutionError::InvalidStorage)?
-                .push(source);
-            queue.push_back((source, *parent));
-        }
+    close_direct_parents(direct_parents)
+}
+
+/// The strict transitive closure of `direct_parents`, and the declarations that reach themselves.
+fn close_direct_parents(
+    mut direct_parents: Vec<Vec<DeclarationId>>,
+) -> Result<AncestorClosures, ResolutionError> {
+    let count = direct_parents.len();
+    for parents in &mut direct_parents {
+        parents.sort_unstable();
+        parents.dedup();
     }
-    for row in &mut dependants {
-        row.sort_unstable();
-        row.dedup();
-    }
-    // Each finite `(source, ancestor)` fact is inserted and queued once. This reaches the same
-    // deterministic transitive closure as repeated whole-model passes without making hierarchy
-    // depth multiply the cost of copying every declaration's row.
-    while let Some((source, ancestor)) = queue.pop_front() {
-        for dependant in dependants
-            .get(source.index())
-            .ok_or(ResolutionError::InvalidStorage)?
-        {
-            let row = closure
-                .get_mut(dependant.index())
-                .ok_or(ResolutionError::InvalidStorage)?;
-            if row.insert(ancestor) {
-                queue.push_back((*dependant, ancestor));
-            }
-        }
+    if direct_parents
+        .iter()
+        .flatten()
+        .any(|parent| parent.index() >= count)
+    {
+        return Err(ResolutionError::InvalidStorage);
     }
 
+    // Components are completed parents-first, so every closure outside the current component is
+    // final when it is read. All members of a component reach the same ancestors; a cyclic
+    // component also reaches each of its own members, which is what marks them cyclic.
     let mut cyclic = std::collections::BTreeSet::new();
-    let mut closures = Vec::with_capacity(declarations.len());
-    for (index, ancestors) in closure.into_iter().enumerate() {
-        let id = DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
-        if ancestors.contains(&id) {
-            cyclic.insert(id);
-            closures.push(
-                ancestors
-                    .into_iter()
-                    .filter(|ancestor| *ancestor != id)
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            );
-        } else {
-            closures.push(ancestors.into_iter().collect::<Vec<_>>().into_boxed_slice());
-        }
-    }
+    let mut closures: Vec<Box<[DeclarationId]>> = vec![Box::default(); count];
+    let mut shared = Vec::new();
+    crate::resolve::components::visit_components_targets_first(
+        &direct_parents,
+        |component, component_of| {
+            let is_cyclic = component.len() > 1
+                || direct_parents[component[0]]
+                    .iter()
+                    .any(|parent| parent.index() == component[0]);
+            shared.clear();
+            for member in component.iter().copied() {
+                for parent in &direct_parents[member] {
+                    if component_of[parent.index()] == component_of[member] {
+                        continue;
+                    }
+                    shared.push(*parent);
+                    shared.extend_from_slice(&closures[parent.index()]);
+                }
+                if is_cyclic {
+                    shared.push(
+                        DeclarationId::from_index(member).map_err(|_| ResolutionError::Capacity)?,
+                    );
+                }
+            }
+            shared.sort_unstable();
+            shared.dedup();
+            for member in component.iter().copied() {
+                let id =
+                    DeclarationId::from_index(member).map_err(|_| ResolutionError::Capacity)?;
+                closures[member] = if is_cyclic {
+                    cyclic.insert(id);
+                    shared
+                        .iter()
+                        .copied()
+                        .filter(|ancestor| *ancestor != id)
+                        .collect()
+                } else {
+                    shared.as_slice().into()
+                };
+            }
+            Ok(())
+        },
+    )?;
     Ok((closures, cyclic))
 }
 
@@ -2463,6 +2531,33 @@ pub(crate) fn resolve_reference<R: ResolutionReferenceFact>(
     indexes: ResolutionIndexes<'_>,
     scratch: ResolutionScratch<'_>,
 ) -> Result<ResolutionStatus, ResolutionError> {
+    resolve_reference_with_path(
+        declarations,
+        paths,
+        reference,
+        domain,
+        indexes,
+        scratch,
+        None,
+    )
+}
+
+/// [`resolve_reference`], also recording what each prefix of the path names: `Resolved` when the
+/// prefix names exactly one declaration, else `Unresolved`. The last entry is the last segment's
+/// candidate before the domain filter, so it is not the reference's own outcome.
+pub(crate) fn resolve_reference_with_path<R: ResolutionReferenceFact>(
+    declarations: &[Declaration],
+    paths: &SymbolPathArena,
+    reference: &R,
+    domain: DeclarationDomain,
+    indexes: ResolutionIndexes<'_>,
+    scratch: ResolutionScratch<'_>,
+    mut hops: Option<&mut Vec<ResolutionStatus>>,
+) -> Result<ResolutionStatus, ResolutionError> {
+    let hop = |candidates: &[DeclarationId]| match candidates {
+        [only] => ResolutionStatus::Resolved(*only),
+        _ => ResolutionStatus::Unresolved,
+    };
     let (segments, rooted) = paths
         .get(reference.path())
         .ok_or(ResolutionError::InvalidStorage)?;
@@ -2505,6 +2600,9 @@ pub(crate) fn resolve_reference<R: ResolutionReferenceFact>(
         scratch
             .candidates
             .extend_from_slice(indexes.exported_names.candidates(None, segments[0]));
+        if let Some(hops) = hops.as_mut() {
+            hops.push(hop(scratch.candidates));
+        }
     } else {
         // When the first segment is also the last (a plain unqualified reference), the winning
         // precedence tier's candidates *are* the final resolution target, so domain compatibility
@@ -2614,6 +2712,9 @@ pub(crate) fn resolve_reference<R: ResolutionReferenceFact>(
             scratch.candidates,
             scratch.work,
         )?;
+        if let Some(hops) = hops.as_mut() {
+            hops.push(hop(scratch.candidates));
+        }
     }
 
     for segment in &segments[1..] {
@@ -2636,6 +2737,9 @@ pub(crate) fn resolve_reference<R: ResolutionReferenceFact>(
         scratch.next_candidates.sort_unstable();
         scratch.next_candidates.dedup();
         std::mem::swap(scratch.candidates, scratch.next_candidates);
+        if let Some(hops) = hops.as_mut() {
+            hops.push(hop(scratch.candidates));
+        }
     }
     // The non-rooted, single-segment case already applied domain-aware tier selection inside
     // `lookup_lexical_into` above (including the incompatible-domain shadow rule), so re-filtering

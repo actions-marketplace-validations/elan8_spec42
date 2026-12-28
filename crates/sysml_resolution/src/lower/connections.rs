@@ -71,6 +71,9 @@ impl SemanticModelBuilder {
         if let PortDefBody::Brace { elements, .. } = &node.value.body {
             for element in elements {
                 match &element.value {
+                    PortDefBodyElement::Dependency(node) => {
+                        self.lower_dependency(document, Some(declaration), node)?;
+                    }
                     PortDefBodyElement::ExtendedDefinition(node) => {
                         self.lower_extended_definition(document, Some(declaration), node)?;
                     }
@@ -204,18 +207,27 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
-        if let Some(relationship) = &node.value.references {
-            self.lower_subsetting_relationship(document, declaration, relationship)?;
-        }
-        if let Some(relationship) = &node.value.crosses {
-            self.lower_subsetting_relationship(document, declaration, relationship)?;
-        }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::Crosses,
+            &node.value.crosses,
+        )?;
         if let Some(relationship) = &node.value.intersects {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
         if let PortBody::Brace { elements, .. } = &node.value.body {
             for element in elements {
                 match &element.value {
+                    PortBodyElement::Dependency(node) => {
+                        self.lower_dependency(document, Some(declaration), node)?;
+                    }
                     PortBodyElement::ExtendedDefinition(node) => {
                         self.lower_extended_definition(document, Some(declaration), node)?;
                     }
@@ -229,12 +241,7 @@ impl SemanticModelBuilder {
                         self.lower_part_usage(document, Some(declaration), part_usage)?;
                     }
                     PortBodyElement::OccurrenceUsage(node) => {
-                        // New upstream member kind: kept visible as unsupported rather than dropped.
-                        self.push_unsupported(
-                            document,
-                            UnsupportedFamily::PortUsageMember,
-                            node.span,
-                        );
+                        self.lower_occurrence_usage(document, Some(declaration), node)?;
                     }
                     PortBodyElement::VariantUsage(node) => {
                         // New upstream member kind: kept visible as unsupported rather than dropped.
@@ -385,8 +392,6 @@ impl SemanticModelBuilder {
         }
         for relationship in [
             node.value.redefines.as_ref(),
-            node.value.references.as_ref(),
-            node.value.crosses.as_ref(),
             node.value.intersects.as_ref(),
         ]
         .into_iter()
@@ -394,14 +399,22 @@ impl SemanticModelBuilder {
         {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
-        if let Some(end) = &node.value.connect_from {
-            self.lower_connector_end(document, declaration, end)?;
-        }
-        if let Some(end) = &node.value.connect_to {
-            self.lower_connector_end(document, declaration, end)?;
-        }
-        for end in &node.value.connect_extra_ends {
-            self.lower_connector_end(document, declaration, end)?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::Crosses,
+            &node.value.crosses,
+        )?;
+        if let Some(connector) = &node.value.connector {
+            for end in connector_part_ends(connector) {
+                self.lower_connector_end(document, declaration, end)?;
+            }
         }
         self.lower_connection_body(document, declaration, &node.value.body)
     }
@@ -429,6 +442,9 @@ impl SemanticModelBuilder {
         if let ConnectionDefBody::Brace { elements, .. } = body {
             for element in elements {
                 match &element.value {
+                    ConnectionDefBodyElement::Dependency(node) => {
+                        self.lower_dependency(document, Some(declaration), node)?;
+                    }
                     ConnectionDefBodyElement::ExtendedDefinition(node) => {
                         self.lower_extended_definition(document, Some(declaration), node)?;
                     }
@@ -505,6 +521,43 @@ impl SemanticModelBuilder {
                             UnsupportedFamily::ConnectionDefinitionMember,
                             node,
                         )?,
+                    // A connection definition body is a `DefinitionBody` (SysML BNF 664, 234), so
+                    // its behavior members lower as they do in a part definition body.
+                    ConnectionDefBodyElement::ActionDef(action_def) => {
+                        self.lower_action_def(document, Some(declaration), action_def)?;
+                    }
+                    ConnectionDefBodyElement::ActionUsage(action_usage) => {
+                        self.lower_action_usage(document, Some(declaration), action_usage)?;
+                    }
+                    ConnectionDefBodyElement::StateDef(state_def) => {
+                        self.lower_state_def(document, Some(declaration), state_def)?;
+                    }
+                    ConnectionDefBodyElement::StateUsage(state_usage) => {
+                        self.lower_state_usage(document, Some(declaration), state_usage)?;
+                    }
+                    ConnectionDefBodyElement::ExhibitState(node) => {
+                        self.lower_exhibit_state(
+                            document,
+                            Some(declaration),
+                            UnsupportedFamily::ConnectionDefinitionMember,
+                            node,
+                        )?;
+                    }
+                    ConnectionDefBodyElement::CalcDef(calc_def) => {
+                        self.lower_calc_def(document, Some(declaration), calc_def)?;
+                    }
+                    ConnectionDefBodyElement::CalcUsage(calc_usage) => {
+                        self.lower_calc_usage(document, Some(declaration), calc_usage)?;
+                    }
+                    ConnectionDefBodyElement::ConstraintDef(constraint_def) => {
+                        self.lower_constraint_def(document, Some(declaration), constraint_def)?;
+                    }
+                    ConnectionDefBodyElement::ConstraintUsage(constraint_usage) => {
+                        self.lower_constraint_usage(document, Some(declaration), constraint_usage)?;
+                    }
+                    ConnectionDefBodyElement::Perform(perform) => {
+                        self.lower_perform(document, Some(declaration), perform)?;
+                    }
                 }
             }
         }
@@ -541,10 +594,20 @@ impl SemanticModelBuilder {
         // the same modifier facts every other usage records.
         let prefix = &node.value.ref_prefix;
         let (is_abstract, variation) = definition_prefix_node_modifiers(prefix.variance.as_ref());
+        // `DefaultInterfaceEnd : PortUsage = isEnd ?= 'end' Usage` (SysML 8.2.2.14.1): every end
+        // of an interface is a `PortUsage` (`InterfaceDefinition::interfaceEnd : PortUsage`,
+        // 8.3.14.2). Other connector ends keep the connection-usage placeholder that
+        // `declaration_family` documents.
+        let kind = match self.declarations[owner.index()].kind {
+            DeclarationKind::InterfaceDefinition | DeclarationKind::InterfaceUsage => {
+                DeclarationKind::PortUsage
+            }
+            _ => DeclarationKind::ConnectionUsage,
+        };
         let declaration = self.push_typed_declaration(
             document,
             Some(owner),
-            DeclarationKind::ConnectionUsage,
+            kind,
             name,
             node.span,
             DeclarationFacts {
@@ -575,24 +638,16 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.typing {
             self.lower_typing_relationship(document, declaration, relationship)?;
         }
-        if let Some(relationship) = &node.value.references {
-            for target in relationship.value.target.iter().copied() {
-                let span = self.documents[document.index()]
-                    .parsed
-                    .qualified_reference(target)
-                    .ok_or(ConstructionError::InvalidParserReference)?
-                    .metadata
-                    .span;
-                self.push_reference(PendingReference {
-                    source: declaration,
-                    kind: ReferenceKind::ConnectorEnd,
-                    document,
-                    local: target,
-                    flags: RelationshipFlags::default(),
-                    span,
-                    import: None,
-                })?;
-            }
+        // A reference-only end (`end e ::> target;`) names the connected feature.
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::ConnectorEnd,
+            &node.value.references,
+        )?;
+        // `end e ::> a :> b`: an ordinary subsetting beside the reference subsetting.
+        if let Some(relationship) = &node.value.subsets {
+            self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
@@ -642,9 +697,7 @@ impl SemanticModelBuilder {
         owner: DeclarationId,
         node: &Node<ConnectStmt>,
     ) -> Result<(), ConstructionError> {
-        self.lower_connector_end(document, owner, &node.value.from)?;
-        self.lower_connector_end(document, owner, &node.value.to)?;
-        for end in &node.value.extra_ends {
+        for end in connector_part_ends(&node.value.connector) {
             self.lower_connector_end(document, owner, end)?;
         }
         // `ConnectionUsage`'s body is `UsageBody`, so a braced `connect a to b { ... }` owns the
@@ -838,6 +891,9 @@ impl SemanticModelBuilder {
         if let InterfaceDefBody::Brace { elements, .. } = body {
             for element in elements {
                 match &element.value {
+                    InterfaceDefBodyElement::Dependency(node) => {
+                        self.lower_dependency(document, Some(declaration), node)?;
+                    }
                     InterfaceDefBodyElement::ExtendedDefinition(node) => {
                         self.lower_extended_definition(document, Some(declaration), node)?;
                     }
@@ -911,7 +967,7 @@ impl SemanticModelBuilder {
 
     /// Lowers a package/definition/usage-level `interface` feature member (BNF InterfaceUsage),
     /// mirroring `lower_connection_usage`: ownership, membership, an optional `:` typing target,
-    /// `subsets`/`redefines` subsetting relationships, and connector-end structure (`connect`
+    /// `subsets`/`redefines`/`references` relationships, and connector-end structure (`connect`
     /// endpoints via `lower_interface_connector_expression`, reusing the same
     /// `ReferenceKind::ConnectorEnd` machinery `interface def`/`connection` usage use). Resolved
     /// upstream in `0757de13` (planning/UPSTREAM_PARSER_GAPS.md #6).
@@ -955,27 +1011,47 @@ impl SemanticModelBuilder {
                     (prefix, None, None, None, None, &no_multiplicity_modifiers)
                 }
             };
-        let (subsets, redefines, ends, body) = match &node.value {
+        let (subsets, redefines, references, ends, body) = match &node.value {
             ParserInterfaceUsage::TypedConnect {
                 subsets,
                 redefines,
+                references,
                 part,
                 body,
                 ..
-            }
-            | ParserInterfaceUsage::Connection {
+            } => (
+                subsets.as_ref(),
+                redefines.as_ref(),
+                references.as_slice(),
+                Some(part),
+                body,
+            ),
+            ParserInterfaceUsage::Connection {
                 subsets,
                 redefines,
                 part,
                 body,
                 ..
-            } => (subsets.as_ref(), redefines.as_ref(), Some(part), body),
+            } => (
+                subsets.as_ref(),
+                redefines.as_ref(),
+                &[][..],
+                Some(part),
+                body,
+            ),
             ParserInterfaceUsage::Declaration {
                 subsets,
                 redefines,
+                references,
                 body,
                 ..
-            } => (subsets.as_ref(), redefines.as_ref(), None, body),
+            } => (
+                subsets.as_ref(),
+                redefines.as_ref(),
+                references.as_slice(),
+                None,
+                body,
+            ),
         };
         let name = self.intern_declaration_name(document, name)?;
         let short_name = self.intern_short_name(document, short_name)?;
@@ -1029,11 +1105,20 @@ impl SemanticModelBuilder {
         if let Some(relationship) = redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            references,
+        )?;
         if let Some(part) = ends {
             self.lower_interface_part(document, declaration, part)?;
         }
         for element in body.members() {
             match &element.value {
+                InterfaceUsageBodyElement::Dependency(node) => {
+                    self.lower_dependency(document, Some(declaration), node)?;
+                }
                 InterfaceUsageBodyElement::ExtendedDefinition(node) => {
                     self.lower_extended_definition(document, Some(declaration), node)?;
                 }
@@ -1496,6 +1581,12 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
         if let Some(source) = &node.value.source {
             self.lower_kerml_connector_end(
                 document,
@@ -1570,6 +1661,9 @@ impl SemanticModelBuilder {
             // count starts at zero, as a connection usage's does, so a named (`references`) end,
             // which is its own end declaration, is counted alongside a bare one.
             DeclarationFacts {
+                modifiers: occurrence_prefix_modifiers(&node.value.prefix),
+                direction: occurrence_prefix_direction(&node.value.prefix),
+                portion_kind: portion_kind_node_fact(node.value.prefix.portion()),
                 owned_end_feature_count: Some(0),
                 ..DeclarationFacts::none()
             },
@@ -1577,11 +1671,16 @@ impl SemanticModelBuilder {
         self.push_membership(
             declaration,
             MembershipKind::Feature,
-            Visibility::Default,
+            self.member_visibility(
+                &node.value.membership,
+                ParserMembershipKind::FeatureMembership,
+            )?,
             node.span,
         )?;
-        self.lower_connector_end(document, declaration, &node.value.from)?;
-        self.lower_connector_end(document, declaration, &node.value.to)?;
+        self.lower_occurrence_prefix_members(document, declaration, &node.value.prefix)?;
+        for end in connector_part_ends(&node.value.connector) {
+            self.lower_connector_end(document, declaration, end)?;
+        }
         if let Some(relationship) = &node.value.subsets {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
@@ -1593,4 +1692,20 @@ impl SemanticModelBuilder {
         }
         Ok(())
     }
+}
+
+/// The ends of a binary (`a to b`) or parenthesized (`(a, b, c)`) connector, in authored order.
+fn connector_part_ends(
+    part: &sysml_v2_parser::ast::ConnectorPart,
+) -> impl Iterator<Item = &Node<sysml_v2_parser::ast::ConnectionEnd>> {
+    use sysml_v2_parser::ast::ConnectorPart;
+    let (first, second, remaining): (_, _, &[_]) = match part {
+        ConnectorPart::Binary { from, to } => (from, to, &[]),
+        ConnectorPart::Nary {
+            first,
+            second,
+            remaining,
+        } => (first, second, remaining),
+    };
+    [first, second].into_iter().chain(remaining)
 }

@@ -32,7 +32,7 @@ package SequenceOutside {
 # SMG
 ~~~sexpr
 (semantic-model
-  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:51295c3371cf14667b45259f2fc18d7f8fb554a693075362e8eeb81a669411f2") (admitted (standard-library 94)))
+  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:7df912e38106922074921ec2d7119892cc6c6d22dc80e3f98f6356d5fe416486") (admitted (standard-library 94)))
   (declarations
     (declaration (id (node (document "memory://snapshot/diagram_sequence_outside_lifeline.md") (qualified-name "SequenceOutside"))) (kind package) (membership (kind owning) (visibility default)))
     (declaration (id (node (document "memory://snapshot/diagram_sequence_outside_lifeline.md") (path (named (kind package) (name "SequenceOutside")) (anonymous (kind import) (ordinal 0))))) (kind import) (membership (kind import) (visibility private)) (authored (membership (kind import) (visibility private)) (relationships (namespaceImport (reference "StandardViewDefinitions") (import (shape namespace) (recursive false))))))
@@ -284,8 +284,8 @@ package SequenceOutside {
 ## diagram.json
 ~~~json
 {
-  "schemaVersion": 12,
-  "modelDigest": "blake3:2217f62073824d52eb25a7e5845317178fbbbf4d70f69a568e1634c13543a0b0",
+  "schemaVersion": 15,
+  "modelDigest": "blake3:4d6cbd465a0d554a088c3340d6096aeeb5b8c190087ef49744ee84e4c1ae1461",
   "documents": [
     {
       "uri": "memory://snapshot/diagram_sequence_outside_lifeline.md",
@@ -371,11 +371,6 @@ package SequenceOutside {
     {
       "document": 0,
       "kind": "qualified-name",
-      "qualifiedName": "SequenceOutside::Interaction::delivery::"
-    },
-    {
-      "document": 0,
-      "kind": "qualified-name",
       "qualifiedName": "SequenceOutside::Interaction::sender"
     },
     {
@@ -394,34 +389,6 @@ package SequenceOutside {
       "qualifiedName": "SequenceOutside::selected"
     },
     {
-      "kind": "source-anchor",
-      "metaclass": "FlowEnd",
-      "ownerQualifiedName": "SequenceOutside::Interaction::delivery",
-      "source": 4,
-      "sourceDomain": "workspace"
-    },
-    {
-      "kind": "source-anchor",
-      "metaclass": "FlowEnd",
-      "ownerQualifiedName": "SequenceOutside::Interaction::delivery",
-      "source": 5,
-      "sourceDomain": "workspace"
-    },
-    {
-      "kind": "source-anchor",
-      "metaclass": "Feature",
-      "ownerQualifiedName": "SequenceOutside::Interaction::delivery::",
-      "source": 4,
-      "sourceDomain": "workspace"
-    },
-    {
-      "kind": "source-anchor",
-      "metaclass": "Feature",
-      "ownerQualifiedName": "SequenceOutside::Interaction::delivery::",
-      "source": 5,
-      "sourceDomain": "workspace"
-    },
-    {
       "kind": "relationship",
       "ordinal": 0,
       "relationshipKind": "containment",
@@ -432,18 +399,6 @@ package SequenceOutside {
       "ordinal": 2,
       "relationshipKind": "containment",
       "source": 0
-    },
-    {
-      "kind": "relationship",
-      "ordinal": 3,
-      "relationshipKind": "containment",
-      "source": 1
-    },
-    {
-      "kind": "relationship",
-      "ordinal": 5,
-      "relationshipKind": "containment",
-      "source": 1
     },
     {
       "kind": "relationship",
@@ -459,25 +414,13 @@ package SequenceOutside {
     },
     {
       "kind": "relationship",
-      "ordinal": 4,
-      "relationshipKind": "containment",
-      "source": 2
-    },
-    {
-      "kind": "relationship",
-      "ordinal": 6,
-      "relationshipKind": "containment",
-      "source": 2
-    },
-    {
-      "kind": "relationship",
       "ordinal": 1,
       "relationshipKind": "containment",
-      "source": 3
+      "source": 2
     }
   ],
   "selectedView": {
-    "reference": 6,
+    "reference": 5,
     "kind": "sequence-view",
     "name": "selected",
     "source": 6
@@ -495,65 +438,29 @@ package SequenceOutside {
       {
         "kind": "containment",
         "navigation": 1,
-        "origin": 6,
+        "origin": 2,
         "provenance": "authored",
-        "reference": 11,
+        "reference": 6,
         "source": 0,
-        "target": 6
+        "target": 2
       },
       {
         "kind": "containment",
         "navigation": 2,
-        "origin": 7,
+        "origin": 3,
         "provenance": "authored",
-        "reference": 19,
-        "source": 6,
-        "target": 7
+        "reference": 10,
+        "source": 2,
+        "target": 3
       },
       {
         "kind": "containment",
         "navigation": 3,
         "origin": 1,
         "provenance": "authored",
-        "reference": 12,
+        "reference": 7,
         "source": 0,
         "target": 1
-      },
-      {
-        "kind": "containment",
-        "navigation": 4,
-        "origin": 2,
-        "provenance": "authored",
-        "reference": 13,
-        "source": 1,
-        "target": 2
-      },
-      {
-        "kind": "containment",
-        "navigation": 4,
-        "origin": 3,
-        "provenance": "authored",
-        "reference": 17,
-        "source": 2,
-        "target": 3
-      },
-      {
-        "kind": "containment",
-        "navigation": 5,
-        "origin": 4,
-        "provenance": "authored",
-        "reference": 14,
-        "source": 1,
-        "target": 4
-      },
-      {
-        "kind": "containment",
-        "navigation": 5,
-        "origin": 5,
-        "provenance": "authored",
-        "reference": 18,
-        "source": 4,
-        "target": 5
       }
     ],
     "exposedRoots": [
@@ -565,7 +472,7 @@ package SequenceOutside {
         1
       ],
       "participants": [
-        6
+        2
       ]
     },
     "nodes": [
@@ -574,7 +481,7 @@ package SequenceOutside {
           {
             "kind": "parts",
             "members": [
-              6
+              2
             ],
             "provenance": "direct"
           },
@@ -623,87 +530,11 @@ package SequenceOutside {
         }
       },
       {
-        "compartments": [],
-        "conjugated": false,
-        "direction": null,
-        "featureDirection": null,
-        "metaclass": "FlowEnd",
-        "multiplicity": null,
-        "name": null,
-        "notationRole": "unsupported",
-        "owner": 1,
-        "presentationKey": "p:2ee845c4848e4dd45eb0be8af0ed63496c1eacaa28e90160ab770e2c9d70bcc6",
-        "reference": 7,
-        "source": 4,
-        "stateSubaction": null,
-        "successionGuard": null,
-        "typing": {
-          "status": "absent"
-        }
-      },
-      {
-        "compartments": [],
-        "conjugated": false,
-        "direction": null,
-        "featureDirection": null,
-        "metaclass": "Feature",
-        "multiplicity": null,
-        "name": null,
-        "notationRole": "unsupported",
-        "owner": 2,
-        "presentationKey": "p:6bc5aa92da8b5ecd54388a52d2f6c9efa704a5394c13bbe768079b8cbfc885d1",
-        "reference": 9,
-        "source": 4,
-        "stateSubaction": null,
-        "successionGuard": null,
-        "typing": {
-          "status": "absent"
-        }
-      },
-      {
-        "compartments": [],
-        "conjugated": false,
-        "direction": null,
-        "featureDirection": null,
-        "metaclass": "FlowEnd",
-        "multiplicity": null,
-        "name": null,
-        "notationRole": "unsupported",
-        "owner": 1,
-        "presentationKey": "p:2297a575fd08e056ad078ed06eb7de94329cc66e02cdf19619c023baa001182b",
-        "reference": 8,
-        "source": 5,
-        "stateSubaction": null,
-        "successionGuard": null,
-        "typing": {
-          "status": "absent"
-        }
-      },
-      {
-        "compartments": [],
-        "conjugated": false,
-        "direction": null,
-        "featureDirection": null,
-        "metaclass": "Feature",
-        "multiplicity": null,
-        "name": null,
-        "notationRole": "unsupported",
-        "owner": 4,
-        "presentationKey": "p:303bbf931656f062fcb7edd95774243d1c8055de9bc080d10c96c8e0cfd6e084",
-        "reference": 10,
-        "source": 5,
-        "stateSubaction": null,
-        "successionGuard": null,
-        "typing": {
-          "status": "absent"
-        }
-      },
-      {
         "compartments": [
           {
             "kind": "occurrences",
             "members": [
-              7
+              3
             ],
             "provenance": "direct"
           }
@@ -717,7 +548,7 @@ package SequenceOutside {
         "notationRole": "usage",
         "owner": 0,
         "presentationKey": "p:6df0ec8c40b9d7d8e93287f2aeb56fda92ff177215c5f4fac7cc3bc19fc5a3e0",
-        "reference": 3,
+        "reference": 2,
         "source": 1,
         "stateSubaction": null,
         "successionGuard": null,
@@ -734,9 +565,9 @@ package SequenceOutside {
         "multiplicity": null,
         "name": "sent",
         "notationRole": "usage",
-        "owner": 6,
+        "owner": 2,
         "presentationKey": "p:07fa0ed4f25045185c8131d91774ca535633b1be5b4e75645c8154f864d85bee",
-        "reference": 4,
+        "reference": 3,
         "source": 2,
         "stateSubaction": null,
         "successionGuard": null,
@@ -750,10 +581,10 @@ package SequenceOutside {
         "kind": "flowSource",
         "navigation": 4,
         "provenance": "authored",
-        "reference": 15,
+        "reference": 8,
         "source": 1,
         "target": {
-          "node": 7,
+          "node": 3,
           "status": "resolved"
         }
       },
@@ -761,10 +592,10 @@ package SequenceOutside {
         "kind": "flowTarget",
         "navigation": 5,
         "provenance": "authored",
-        "reference": 16,
+        "reference": 9,
         "source": 1,
         "target": {
-          "reference": 5,
+          "reference": 4,
           "status": "resolved"
         }
       }
@@ -772,7 +603,7 @@ package SequenceOutside {
     "scene": {
       "kind": "sequence",
       "lifelines": [
-        6
+        2
       ],
       "messages": [
         {
@@ -785,7 +616,7 @@ package SequenceOutside {
           },
           "provenance": "authored",
           "source": {
-            "lifeline": 6,
+            "lifeline": 2,
             "status": "resolved"
           },
           "target": {

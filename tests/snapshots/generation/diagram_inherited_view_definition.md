@@ -27,7 +27,7 @@ package InheritedViews {
         filter @SysML::PartDefinition or @SysML::PartUsage or @SysML::PortUsage or @SysML::ConnectionUsage;
     }
     view def Refined :> Structure, InterconnectionView;
-    view selected : Refined { expose Assembly; filter not @SysML::AttributeUsage; }
+    view selected : Refined { expose Assembly; filter not (@SysML::AttributeUsage); }
 }
 ~~~
 # EXPECTED DIAGNOSTICS
@@ -51,7 +51,7 @@ package InheritedViews {
 # SMG
 ~~~sexpr
 (semantic-model
-  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:c86d2499366cd95501037d3671717151f1d5e3a0f2a853add0b457bb5a9dd8fd") (admitted (standard-library 94)))
+  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:323747d759b8520dca9dd813d8f9e31be3b8251d5e745873f46b1c758878ae1c") (admitted (standard-library 94)))
   (declarations
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews"))) (kind package) (membership (kind owning) (visibility default)))
     (declaration (id (node (document "memory://snapshot/model.sysml") (path (named (kind package) (name "InheritedViews")) (anonymous (kind import) (ordinal 0))))) (kind import) (membership (kind import) (visibility private)) (authored (membership (kind import) (visibility private)) (relationships (namespaceImport (reference "StandardViewDefinitions") (import (shape namespace) (recursive false))))))
@@ -193,7 +193,7 @@ package InheritedViews {
   )
   (evaluation
     (filter (owner (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Structure"))) (form view) (state unsupported) (start 12 15) (end 12 106))
-    (filter (owner (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::selected"))) (form view) (state unsupported) (start 15 54) (end 15 80))
+    (filter (owner (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::selected"))) (form view) (state unsupported) (start 15 54) (end 15 82))
   )
 )
 ~~~
@@ -545,7 +545,7 @@ package InheritedViews {
 ~~~sexpr
 (connections
   (connector (id (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Assembly::link"))) (kind interface) (type (resolved (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Link")))) (end bare (feature-chain (root (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Assembly::sender"))) (terminal (resolved (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Sender::p")))) (path (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Assembly::sender")) (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Sender::p"))) "sender::p")) (end bare (feature-chain (root (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Assembly::receiver"))) (terminal (resolved (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Receiver::p")))) (path (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Assembly::receiver")) (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Receiver::p"))) "receiver::p")))
-  (connector (id (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Link"))) (kind interface))
+  (connector (id (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Link"))) (kind interface) (end (name (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Link::x"))) unconnected) (end (name (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Link::y"))) unconnected))
 )
 ~~~
 # NAVIGATION
@@ -641,7 +641,7 @@ package InheritedViews {
       (outcome (status resolved) (target (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::Refined")))))
     )
   )
-  (query (document "memory://snapshot/model.sysml") (range (start 15 59) (end 15 80)) (probe (position 15 59))
+  (query (document "memory://snapshot/model.sysml") (range (start 15 60) (end 15 81)) (probe (position 15 60))
     (reference (id (source (node (document "memory://snapshot/model.sysml") (qualified-name "InheritedViews::selected"))) (kind filterMetadataTest) (ordinal 0) (authored-target "SysML::AttributeUsage")
       (outcome (status resolved) (target (node (document "memory://snapshot/sysml.library/sys_ml.md") (qualified-name "SysML::Systems::AttributeUsage")))))
     )
@@ -657,8 +657,8 @@ package InheritedViews {
 ## diagram.json
 ~~~json
 {
-  "schemaVersion": 12,
-  "modelDigest": "blake3:33ee14008f035f858157bd446a560faed02e75a8a070e03611e5f845a9852404",
+  "schemaVersion": 15,
+  "modelDigest": "blake3:741317452538edd1b0209c68f41d5bc3e7bace5cb74d4686cffdc1a3d9f747c6",
   "documents": [
     {
       "uri": "memory://snapshot/model.sysml",

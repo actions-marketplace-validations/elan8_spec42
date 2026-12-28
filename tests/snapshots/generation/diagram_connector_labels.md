@@ -42,7 +42,7 @@ package Links {
 # SMG
 ~~~sexpr
 (semantic-model
-  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:0525682b4202320ed1e6cf33f61e7d9954301fc8f72b8f15d9d1d4cc153b0a51") (admitted (standard-library 94)))
+  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:4114ed376e36a132636f48ebf7ce83842464b7969180b81d6501c1f3c6ae017b") (admitted (standard-library 94)))
   (declarations
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links"))) (kind package) (membership (kind owning) (visibility default)))
     (declaration (id (node (document "memory://snapshot/model.sysml") (path (named (kind package) (name "Links")) (anonymous (kind import) (ordinal 0))))) (kind import) (membership (kind import) (visibility private)) (authored (membership (kind import) (visibility private)) (relationships (namespaceImport (reference "StandardViewDefinitions") (import (shape namespace) (recursive false))))))
@@ -50,8 +50,8 @@ package Links {
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::Box::p"))) (kind port) (membership (kind feature) (visibility default)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::Box::q"))) (kind port) (membership (kind feature) (visibility default)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink"))) (kind interface-def) (membership (kind owning) (visibility default)))
-    (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::a"))) (kind connection) (membership (kind feature) (visibility default)) (facts (positional-end 0)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
-    (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::b"))) (kind connection) (membership (kind feature) (visibility default)) (facts (positional-end 1)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
+    (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::a"))) (kind port) (membership (kind feature) (visibility default)) (facts (positional-end 0)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
+    (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::b"))) (kind port) (membership (kind feature) (visibility default)) (facts (positional-end 1)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::PowerLink"))) (kind connection-def) (membership (kind owning) (visibility default)))
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::PowerLink::source"))) (kind connection) (membership (kind feature) (visibility default)) (facts (positional-end 0)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
     (declaration (id (node (document "memory://snapshot/model.sysml") (qualified-name "Links::PowerLink::target"))) (kind connection) (membership (kind feature) (visibility default)) (facts (positional-end 1)) (authored (membership (kind feature) (visibility default)) (relationships (featureTyping (reference "PowerPort")))))
@@ -180,12 +180,12 @@ package Links {
     (relationship (kind subsetting) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::Box::q"))) (target (node (document "memory://snapshot/sysml.library/ports.md") (qualified-name "Ports::ports"))) (provenance implied))
     (relationship (kind specialization) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink"))) (target (node (document "memory://snapshot/sysml.library/interfaces.md") (qualified-name "Interfaces::BinaryInterface"))) (provenance implied))
     (relationship (kind specialization) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink"))) (target (node (document "memory://snapshot/sysml.library/interfaces.md") (qualified-name "Interfaces::Interface"))) (provenance implied))
-    (relationship (kind subsetting) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::a"))) (target (node (document "memory://snapshot/sysml.library/connections.md") (qualified-name "Connections::connections"))) (provenance implied))
     (relationship (kind redefinition) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::a"))) (target (node (document "memory://snapshot/sysml.library/interfaces.md") (qualified-name "Interfaces::BinaryInterface::source"))) (provenance implied))
     (relationship (kind typeFeaturing) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::a"))) (target (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink"))) (provenance implied))
-    (relationship (kind subsetting) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::b"))) (target (node (document "memory://snapshot/sysml.library/connections.md") (qualified-name "Connections::connections"))) (provenance implied))
+    (relationship (kind subsetting) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::a"))) (target (node (document "memory://snapshot/sysml.library/ports.md") (qualified-name "Ports::ports"))) (provenance implied))
     (relationship (kind redefinition) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::b"))) (target (node (document "memory://snapshot/sysml.library/interfaces.md") (qualified-name "Interfaces::BinaryInterface::target"))) (provenance implied))
     (relationship (kind typeFeaturing) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::b"))) (target (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink"))) (provenance implied))
+    (relationship (kind subsetting) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::DataLink::b"))) (target (node (document "memory://snapshot/sysml.library/ports.md") (qualified-name "Ports::ports"))) (provenance implied))
     (relationship (kind specialization) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::PowerLink"))) (target (node (document "memory://snapshot/sysml.library/connections.md") (qualified-name "Connections::BinaryConnection"))) (provenance implied))
     (relationship (kind specialization) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::PowerLink"))) (target (node (document "memory://snapshot/sysml.library/connections.md") (qualified-name "Connections::Connection"))) (provenance implied))
     (relationship (kind redefinition) (source (node (document "memory://snapshot/model.sysml") (qualified-name "Links::PowerLink::source"))) (target (node (document "memory://snapshot/sysml.library/connections.md") (qualified-name "Connections::BinaryConnection::source"))) (provenance implied))
@@ -950,8 +950,8 @@ package Links {
 ## diagram.json
 ~~~json
 {
-  "schemaVersion": 12,
-  "modelDigest": "blake3:b828ec482f7ebddb25b0599f6a81d0d635bcfc19c265fc65bf86e0c7be812159",
+  "schemaVersion": 15,
+  "modelDigest": "blake3:593f0f1feb7d681f47fe06231297dbe3f2c924acda43dd2cc06eaaabf5dea60a",
   "documents": [
     {
       "uri": "memory://snapshot/model.sysml",
@@ -1984,9 +1984,7 @@ package Links {
         5,
         6,
         7,
-        8,
-        19,
-        20
+        8
       ],
       "parts": [
         0,
@@ -2023,7 +2021,9 @@ package Links {
         13,
         14,
         16,
-        17
+        17,
+        19,
+        20
       ]
     },
     "nodes": [
@@ -2534,7 +2534,7 @@ package Links {
       {
         "compartments": [
           {
-            "kind": "connections",
+            "kind": "ports",
             "members": [
               19,
               20
@@ -2570,12 +2570,12 @@ package Links {
         "conjugated": false,
         "direction": null,
         "featureDirection": null,
-        "metaclass": "ConnectionUsage",
+        "metaclass": "PortUsage",
         "multiplicity": null,
         "name": "a",
         "notationRole": "usage",
         "owner": 18,
-        "presentationKey": "p:d02fb3e9429410305c4e84ed566429974523caad1b4c7a09fa09904dfcabca5a",
+        "presentationKey": "p:fe58a05955b12cf5dad3d21e633570668f95e1573989b47256b7f0f725f995aa",
         "reference": 4,
         "source": 4,
         "stateSubaction": null,
@@ -2595,12 +2595,12 @@ package Links {
         "conjugated": false,
         "direction": null,
         "featureDirection": null,
-        "metaclass": "ConnectionUsage",
+        "metaclass": "PortUsage",
         "multiplicity": null,
         "name": "b",
         "notationRole": "usage",
         "owner": 18,
-        "presentationKey": "p:f22a334b1236fad3d2a06369f8f992b9efa108bf45f08fcd4fec6ebbea5a296b",
+        "presentationKey": "p:8905b7be7af3b14b0453a00e577a133fddfbad48587faa41e71af0f2773060a3",
         "reference": 5,
         "source": 6,
         "stateSubaction": null,

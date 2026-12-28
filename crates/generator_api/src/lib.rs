@@ -8,12 +8,13 @@ mod path;
 pub use artifacts::{Artifact, ArtifactError, ArtifactLimits, ArtifactSet};
 pub use diagnostics::{GeneratorDiagnostic, GeneratorDiagnosticLevel};
 pub use model::{
-    DerivationEndpointSummary, DerivationRelationshipSummary, ElementDetail, ElementSummary,
-    GeneratorModelView, ModelQueryError, MultiplicitySummary, QueryLimits, RelationshipSummary,
-    RelationshipTargetSummary, RequirementUsageTypingSummary, RequirementVerificationSummary,
-    SatisfyEndpointSummary, SatisfyPolaritySummary, SatisfyRelationshipSummary, SourceRange,
-    TypingProvenanceSummary, VerificationOutcomeSummary, VerificationRequirementSummary,
-    GENERATOR_SEMANTIC_API_VERSION,
+    DerivationEndpointSummary, DerivationRelationshipSummary, DiagramMatrix,
+    DiagramMatrixCellRelationship, DiagramNodeAddress, ElementDetail, ElementSummary,
+    GeneratorModelView, ModelQueryError, MultiplicitySummary, NonstandardViewSummary, QueryLimits,
+    RelationshipSummary, RelationshipTargetSummary, RequirementUsageTypingSummary,
+    RequirementVerificationSummary, SatisfyEndpointSummary, SatisfyPolaritySummary,
+    SatisfyRelationshipSummary, SourceRange, TypingProvenanceSummary, VerificationOutcomeSummary,
+    VerificationRequirementSummary, GENERATOR_SEMANTIC_API_VERSION,
 };
 pub type GeneratorPublicationCompleteness = sysml_query::resolved_slice::PublicationCompleteness;
 pub use path::{
@@ -22,7 +23,8 @@ pub use path::{
 };
 pub use spec42_generator_protocol::{
     DiagramBrowserMembers, DiagramBrowserRow, DiagramEdge, DiagramEdgeKind, DiagramElement,
-    DiagramIncompleteReason, DiagramMembership, DiagramRelationship, DiagramRelationshipTarget,
-    DiagramSemanticReference, DiagramSourceDomain, DiagramViewKind, DiagramViewMetadata,
+    DiagramElementTable, DiagramIncompleteReason, DiagramMembership, DiagramRelationship,
+    DiagramRelationshipTarget, DiagramRendering, DiagramRenderingKind, DiagramSemanticReference,
+    DiagramSourceDomain, DiagramTableColumn, DiagramTableRow, DiagramViewKind, DiagramViewMetadata,
     DiagramViewProjection, DiagramViewSummary,
 };

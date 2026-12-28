@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -17,9 +17,9 @@ use spec42_generator_protocol::{
 };
 use spec42_generator_protocol::{Metaclass, RelationshipKind as ApiRelationshipKind};
 use sysml_query::resolved_slice::{
-    AnnotationForm, ElementKind, ElementModifier, ElementSource, EvaluatedScalar,
-    MultiplicityBound, MultiplicityFacts, QueryAnswer, QueryOutcome, RelationshipProvenance,
-    RelationshipTarget, SymbolEntry, SymbolId, SymbolToken,
+    AnnotationForm, DiagramProjectedView, ElementKind, ElementModifier, ElementSource,
+    EvaluatedScalar, MultiplicityBound, MultiplicityFacts, QueryAnswer, QueryOutcome,
+    RelationshipProvenance, RelationshipTarget, SymbolEntry, SymbolId, SymbolToken,
 };
 use thiserror::Error;
 
@@ -63,6 +63,19 @@ pub struct MultiplicitySummary {
     pub ordered: bool,
     pub unique: Option<bool>,
     pub implied: bool,
+}
+
+/// An authored view that no standard view definition types. The diagram catalog cannot draw it,
+/// since no view kind applies, so a host reports it with the definitions that type it instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonstandardViewSummary {
+    pub reference: DiagramSemanticReference,
+    pub name: String,
+    /// The owning namespace's qualified name; `None` in a root namespace.
+    pub namespace: Option<String>,
+    pub source: SourceReference,
+    /// The qualified names of the view definitions that type it.
+    pub definitions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +234,59 @@ pub enum TypingProvenanceSummary {
     Implied,
 }
 
+/// How an edit addresses a diagram node; see [`GeneratorModelView::diagram_nodes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagramNodeAddress {
+    /// The node's key in the rendered product.
+    pub presentation_key: String,
+    /// The occurrence path from a view root to the element the node shows, which it ends at.
+    pub path: Box<[SymbolId]>,
+}
+
+/// A relationship matrix in semantic terms; see [`GeneratorModelView::diagram_matrix`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagramMatrix {
+    pub relationship: spec42_generator_protocol::DiagramMatrixRelationship,
+    /// Whether rows are the relationships' targets (the requirements) rather than their sources.
+    pub rows_are_targets: bool,
+    pub rows: Vec<SymbolId>,
+    pub columns: Vec<SymbolId>,
+    /// `(row, column, relationship)` for every relationship a cell shows.
+    pub cells: Vec<(usize, usize, DiagramMatrixCellRelationship)>,
+}
+
+impl DiagramMatrix {
+    /// The (source, target) ends of a cell.
+    pub fn ends(&self, row: usize, column: usize) -> Option<(SymbolId, SymbolId)> {
+        let (row, column) = (*self.rows.get(row)?, *self.columns.get(column)?);
+        Some(if self.rows_are_targets {
+            (column, row)
+        } else {
+            (row, column)
+        })
+    }
+
+    /// The relationships cell (`row`, `column`) shows.
+    pub fn relationships(
+        &self,
+        row: usize,
+        column: usize,
+    ) -> impl Iterator<Item = &DiagramMatrixCellRelationship> {
+        self.cells
+            .iter()
+            .filter(move |(r, c, _)| (*r, *c) == (row, column))
+            .map(|(_, _, relationship)| relationship)
+    }
+}
+
+/// A relationship a matrix cell shows, and the declaration that carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagramMatrixCellRelationship {
+    pub kind: spec42_generator_protocol::RelationshipKind,
+    pub provenance: spec42_generator_protocol::RelationshipProvenance,
+    pub declaration: SymbolId,
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ModelQueryError {
     #[error("unknown or expired element handle `{0}`")]
@@ -255,7 +321,30 @@ pub struct GeneratorModelView {
     /// The catalogued kind of each diagram catalog handle. A view typed by several standard view
     /// definitions has one catalog entry, and one handle, per kind.
     diagram_handle_kinds: Mutex<HashMap<String, sysml_query::resolved_slice::DiagramViewKind>>,
+    /// The document and kind of each default view handle. A default view has no element, so its
+    /// handle resolves to the document it is offered for.
+    default_view_handles: Mutex<
+        HashMap<
+            String,
+            (
+                sysml_query::resolved_slice::DocumentId,
+                sysml_query::resolved_slice::DiagramViewKind,
+            ),
+        >,
+    >,
+    /// The semantic projections of the views most recently asked about, newest last. One view's
+    /// nodes, table rows, matrix and layout keys are each read from its projection, and an edit
+    /// asks for several of them, so a view is projected once, not once per question.
+    semantic_views: Mutex<
+        Vec<(
+            String,
+            Arc<sysml_query::resolved_slice::DiagramViewProjection>,
+        )>,
+    >,
 }
+
+/// How many views' semantic projections a model view keeps.
+const SEMANTIC_VIEW_CACHE: usize = 4;
 
 impl std::fmt::Debug for GeneratorModelView {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -297,6 +386,8 @@ impl GeneratorModelView {
             by_identity,
             handles: Mutex::new(HashMap::new()),
             diagram_handle_kinds: Mutex::new(HashMap::new()),
+            default_view_handles: Mutex::new(HashMap::new()),
+            semantic_views: Mutex::new(Vec::new()),
         })
     }
 
@@ -986,8 +1077,343 @@ impl GeneratorModelView {
         Ok(values)
     }
 
+    /// The default views a host offers beside the authored catalog: one General View of each
+    /// workspace document, which no element declares. They are not part of `diagram_views`, the
+    /// catalog generators see, because their handles name no element: `element` and the other
+    /// element queries do not accept them. `diagram_view` projects them. In document order.
+    pub fn default_diagram_views(&self) -> Result<Vec<DiagramViewSummary>, ModelQueryError> {
+        let defaults = outcome(
+            self.model.diagrams().default_views(),
+            "default diagram views",
+        )?;
+        let mut values = Vec::new();
+        for view in defaults.iter() {
+            // The handle is derived from the document's identity; without one there is nothing
+            // to tell two such views apart, so neither is offered.
+            let Some(document) = self.model.document_identity(view.source.document) else {
+                continue;
+            };
+            let handle = default_view_handle(document, view.kind);
+            self.default_view_handles
+                .lock()
+                .expect("generator handle index poisoned")
+                .insert(handle.clone(), (view.source.document, view.kind));
+            values.push(self.default_view_summary(handle, view));
+        }
+        values.sort_by(|a, b| a.source.uri.cmp(&b.source.uri));
+        self.enforce_limit(values.len())?;
+        Ok(values)
+    }
+
+    /// The authored views the catalog leaves out because no standard view definition types them,
+    /// by name.
+    pub fn nonstandard_diagram_views(
+        &self,
+    ) -> Result<Vec<NonstandardViewSummary>, ModelQueryError> {
+        let views = outcome(
+            self.model.diagrams().nonstandard_views(),
+            "nonstandard diagram views",
+        )?;
+        let mut values = views
+            .iter()
+            .map(|view| {
+                let owner = self
+                    .by_identity
+                    .get(&view.semantic_id)
+                    .and_then(|registered| registered.entry.owner)
+                    .and_then(|owner| self.model.qualified_name(owner))
+                    .map(str::to_owned);
+                Ok(NonstandardViewSummary {
+                    reference: self.diagram_reference(view.semantic_id)?,
+                    name: self
+                        .model
+                        .diagrams()
+                        .view_name(view.semantic_id)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    namespace: owner,
+                    source: source_reference(
+                        &view.source,
+                        self.model
+                            .document_identity(view.source.document)
+                            .unwrap_or_default(),
+                    ),
+                    definitions: view
+                        .definitions
+                        .iter()
+                        .filter_map(|definition| self.model.qualified_name(*definition))
+                        .map(str::to_owned)
+                        .collect(),
+                })
+            })
+            .collect::<Result<Vec<_>, ModelQueryError>>()?;
+        values.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.source.uri.cmp(&b.source.uri))
+        });
+        self.enforce_limit(values.len())?;
+        Ok(values)
+    }
+
     pub fn diagram_view(&self, handle: &str) -> Result<DiagramViewProjection, ModelQueryError> {
         self.diagram_view_expanding(handle, &[])
+    }
+
+    /// The nodes of catalog view `handle`, as the rendered product carries them.
+    pub fn diagram_nodes(&self, handle: &str) -> Result<Vec<DiagramNodeAddress>, ModelQueryError> {
+        Ok(self
+            .semantic_view(handle)?
+            .elements
+            .iter()
+            .map(|element| DiagramNodeAddress {
+                presentation_key: diagram_presentation_key(&element.occurrence_id),
+                path: element.occurrence_id.semantic_path.clone(),
+            })
+            .collect())
+    }
+
+    /// The readable keys a saved layout of catalog view `handle` uses for its nodes, by
+    /// presentation key: the qualified name of the node's view root, then the name of each
+    /// element along its occurrence path, `/`-separated (`Plant::drive/engine/output`). Unlike a
+    /// presentation key, which hashes document identities, it is the same on every machine. A
+    /// node with an unnamed element on its path, or whose key another node shares, has none.
+    pub fn diagram_layout_keys(
+        &self,
+        handle: &str,
+    ) -> Result<BTreeMap<String, String>, ModelQueryError> {
+        let mut keys = BTreeMap::<String, Vec<String>>::new();
+        for element in self.semantic_view(handle)?.elements.iter() {
+            let path = &element.occurrence_id.semantic_path;
+            let key = path.split_first().and_then(|(root, rest)| {
+                let mut key = self.model.qualified_name(*root)?.to_owned();
+                for segment in rest {
+                    key.push('/');
+                    key.push_str(self.model.symbol_name(*segment)?);
+                }
+                Some(key)
+            });
+            if let Some(key) = key {
+                keys.entry(key)
+                    .or_default()
+                    .push(diagram_presentation_key(&element.occurrence_id));
+            }
+        }
+        Ok(keys
+            .into_iter()
+            .filter_map(|(key, nodes)| match nodes.as_slice() {
+                [node] => Some((node.clone(), key)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The document that declares catalog view `handle` and the key its saved layout is filed
+    /// under in that document's layout: the view's qualified name, or `default:` and the view
+    /// kind for a default view.
+    pub fn diagram_view_layout_source(
+        &self,
+        handle: &str,
+    ) -> Result<(String, String), ModelQueryError> {
+        if let Some((document, kind)) = self.default_view(handle) {
+            let document = self
+                .model
+                .document_identity(document)
+                .ok_or_else(|| ModelQueryError::Unresolved("the view's document".into()))?;
+            return Ok((
+                document.to_owned(),
+                format!("default:{}", default_view_layout_name(diagram_kind(kind))),
+            ));
+        }
+        let view = self.resolve_handle(handle)?;
+        let entry = self
+            .by_identity
+            .get(&view)
+            .ok_or_else(|| ModelQueryError::Unresolved("the view is absent".into()))?;
+        let document = self
+            .model
+            .document_identity(entry.entry.location.document)
+            .ok_or_else(|| ModelQueryError::Unresolved("the view's document".into()))?;
+        let name = self
+            .model
+            .qualified_name(view)
+            .ok_or_else(|| ModelQueryError::Unresolved("the view has no qualified name".into()))?;
+        Ok((document.to_owned(), name.to_owned()))
+    }
+
+    /// The semantic projection of catalog view `handle`, projected once while it stays among the
+    /// views most recently asked about.
+    fn semantic_view(
+        &self,
+        handle: &str,
+    ) -> Result<Arc<sysml_query::resolved_slice::DiagramViewProjection>, ModelQueryError> {
+        let cached = |views: &Vec<(String, Arc<_>)>| {
+            views
+                .iter()
+                .find(|(candidate, _)| candidate == handle)
+                .map(|(_, view)| Arc::clone(view))
+        };
+        if let Some(view) = cached(&self.semantic_views.lock().expect("view cache poisoned")) {
+            return Ok(view);
+        }
+        // Projected outside the lock, so other views stay available meanwhile.
+        let view = Arc::new(self.project_semantic_view(handle)?);
+        let mut views = self.semantic_views.lock().expect("view cache poisoned");
+        if let Some(view) = cached(&views) {
+            return Ok(view);
+        }
+        if views.len() >= SEMANTIC_VIEW_CACHE {
+            views.remove(0);
+        }
+        views.push((handle.to_owned(), Arc::clone(&view)));
+        Ok(view)
+    }
+
+    /// The semantic projection of catalog view `handle`, as its diagram kind projects it.
+    fn project_semantic_view(
+        &self,
+        handle: &str,
+    ) -> Result<sysml_query::resolved_slice::DiagramViewProjection, ModelQueryError> {
+        if let Some((document, kind)) = self.default_view(handle) {
+            return outcome(
+                self.model.diagrams().default_view(document, kind),
+                "default diagram view",
+            );
+        }
+        let kind = self
+            .diagram_handle_kinds
+            .lock()
+            .expect("generator handle index poisoned")
+            .get(handle)
+            .copied()
+            .ok_or_else(|| ModelQueryError::UnknownHandle(handle.to_owned()))?;
+        outcome(
+            self.model
+                .diagrams()
+                .view_of_kind(self.resolve_handle(handle)?, kind),
+            "diagram view",
+        )
+    }
+
+    /// The view catalog view `handle` names in this generator's publication; `None` for a
+    /// default view, which the model does not declare.
+    pub fn diagram_view_identity(&self, handle: &str) -> Result<Option<SymbolId>, ModelQueryError> {
+        if self.default_view(handle).is_some() {
+            return Ok(None);
+        }
+        self.resolve_handle(handle).map(Some)
+    }
+
+    /// The document and kind of the default view `handle`, when it names one.
+    fn default_view(
+        &self,
+        handle: &str,
+    ) -> Option<(
+        sysml_query::resolved_slice::DocumentId,
+        sysml_query::resolved_slice::DiagramViewKind,
+    )> {
+        self.default_view_handles
+            .lock()
+            .expect("generator handle index poisoned")
+            .get(handle)
+            .copied()
+    }
+
+    /// The relationship matrix of catalog view `handle` in semantic terms: its rows and columns in
+    /// the order the rendered grid lists them, and the relationships its cells show.
+    pub fn diagram_matrix(&self, handle: &str) -> Result<DiagramMatrix, ModelQueryError> {
+        use spec42_generator_protocol::{DiagramGridLayout, DiagramMatrixRows, DiagramRendering};
+        let unsupported = || {
+            ModelQueryError::Unsupported("the selected view is not a relationship matrix".into())
+        };
+        // Told from the semantic projection, so a view that is not a matrix is not projected
+        // again for the product.
+        let semantic = self.semantic_view(handle)?;
+        if !matches!(
+            semantic.rendering,
+            Some(sysml_query::resolved_slice::DiagramRendering::Matrix { .. })
+        ) {
+            return Err(unsupported());
+        }
+        let projection = self.diagram_view(handle)?;
+        let Some(DiagramRendering::Matrix { selection, .. }) = projection.rendering else {
+            return Err(unsupported());
+        };
+        let DiagramViewMetadata::Grid {
+            layout: DiagramGridLayout::RelationshipMatrix,
+            rows,
+            columns,
+            cells,
+        } = &projection.metadata
+        else {
+            return Err(unsupported());
+        };
+        let occurrences = semantic
+            .elements
+            .iter()
+            .map(|element| {
+                Ok((
+                    self.diagram_occurrence(&element.occurrence_id)?,
+                    element.semantic_id,
+                ))
+            })
+            .collect::<Result<Vec<_>, ModelQueryError>>()?;
+        let missing =
+            || ModelQueryError::Unresolved("a matrix row or column is absent from the view".into());
+        let identity = |occurrence: &DiagramOccurrenceIdentity| {
+            occurrences
+                .iter()
+                .find(|(candidate, _)| candidate == occurrence)
+                .map(|(_, identity)| *identity)
+                .ok_or_else(missing)
+        };
+        let index = |axis: &[DiagramOccurrenceIdentity], occurrence| {
+            axis.iter()
+                .position(|candidate| candidate == occurrence)
+                .ok_or_else(missing)
+        };
+        Ok(DiagramMatrix {
+            relationship: selection.relationship,
+            rows_are_targets: selection.rows == DiagramMatrixRows::Target,
+            rows: rows.iter().map(identity).collect::<Result<_, _>>()?,
+            columns: columns.iter().map(identity).collect::<Result<_, _>>()?,
+            cells: cells
+                .iter()
+                .map(|cell| {
+                    let edge = projection
+                        .edges
+                        .get(cell.edge as usize)
+                        .ok_or_else(missing)?;
+                    let DiagramEdgeKind::Relationship(kind) = edge.kind.clone() else {
+                        return Err(missing());
+                    };
+                    Ok((
+                        index(rows, &cell.row)?,
+                        index(columns, &cell.column)?,
+                        DiagramMatrixCellRelationship {
+                            kind,
+                            provenance: edge.provenance.clone(),
+                            declaration: identity(&edge.origin_occurrence)?,
+                        },
+                    ))
+                })
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// The element table rows of catalog view `handle`, as this generator's publication projected
+    /// them: what a row index or a row and column of the rendered table addresses.
+    pub fn diagram_table_rows(
+        &self,
+        handle: &str,
+    ) -> Result<Box<[sysml_query::resolved_slice::DiagramTableRow]>, ModelQueryError> {
+        self.semantic_view(handle)?
+            .element_table
+            .as_ref()
+            .map(|table| table.rows.clone())
+            .ok_or_else(|| {
+                ModelQueryError::Unsupported("the selected view has no element table".to_owned())
+            })
     }
 
     /// The projection of the catalog view `handle`, with the browser branches whose row keys are
@@ -998,6 +1424,26 @@ impl GeneratorModelView {
         handle: &str,
         expanded: &[String],
     ) -> Result<DiagramViewProjection, ModelQueryError> {
+        // A catalog or default view with nothing expanded is the semantic projection that edits
+        // read, so the two share it.
+        if expanded.is_empty()
+            && (self.default_view(handle).is_some()
+                || self
+                    .diagram_handle_kinds
+                    .lock()
+                    .expect("generator handle index poisoned")
+                    .contains_key(handle))
+        {
+            let projection = self.semantic_view(handle)?;
+            return self.diagram_projection(handle, &projection);
+        }
+        if let Some((document, kind)) = self.default_view(handle) {
+            let projection = outcome(
+                self.model.diagrams().default_view(document, kind),
+                "default diagram view",
+            )?;
+            return self.diagram_projection(handle, &projection);
+        }
         let identity = self.resolve_handle(handle)?;
         let kind = self
             .diagram_handle_kinds
@@ -1014,22 +1460,57 @@ impl GeneratorModelView {
                 .view_expanding(identity, kind, &is_expanded),
             "diagram view",
         )?;
-        let view = DiagramViewSummary {
-            handle: handle.to_owned(),
-            reference: self.diagram_reference(projection.view.semantic_id)?,
-            kind: diagram_kind(projection.view.kind),
-            name: self
-                .model
-                .diagrams()
-                .view_name(projection.view.semantic_id)
-                .unwrap_or_default()
-                .to_owned(),
-            source: source_reference(
-                &projection.view.source,
-                self.model
-                    .document_identity(projection.view.source.document)
-                    .unwrap_or_default(),
-            ),
+        self.diagram_projection(handle, &projection)
+    }
+
+    /// The summary of a default view, which no element authors: its reference names the document
+    /// it is offered for, and its source spans the members it exposes.
+    fn default_view_summary(
+        &self,
+        handle: String,
+        view: &sysml_query::resolved_slice::DiagramDefaultView,
+    ) -> DiagramViewSummary {
+        let document = self
+            .model
+            .document_identity(view.source.document)
+            .unwrap_or_default();
+        DiagramViewSummary {
+            handle,
+            reference: DiagramSemanticReference::DefaultView {
+                document: document.to_owned(),
+            },
+            kind: diagram_kind(view.kind),
+            name: default_view_name(view.kind).to_owned(),
+            source: source_reference(&view.source, document),
+        }
+    }
+
+    fn diagram_projection(
+        &self,
+        handle: &str,
+        projection: &sysml_query::resolved_slice::DiagramViewProjection,
+    ) -> Result<DiagramViewProjection, ModelQueryError> {
+        let view = match &projection.view {
+            DiagramProjectedView::Authored(entry) => DiagramViewSummary {
+                handle: handle.to_owned(),
+                reference: self.diagram_reference(entry.semantic_id)?,
+                kind: diagram_kind(entry.kind),
+                name: self
+                    .model
+                    .diagrams()
+                    .view_name(entry.semantic_id)
+                    .unwrap_or_default()
+                    .to_owned(),
+                source: source_reference(
+                    &entry.source,
+                    self.model
+                        .document_identity(entry.source.document)
+                        .unwrap_or_default(),
+                ),
+            },
+            DiagramProjectedView::Default(view) => {
+                self.default_view_summary(handle.to_owned(), view)
+            }
         };
         let elements = projection
             .elements
@@ -1095,6 +1576,8 @@ impl GeneratorModelView {
                     sysml_query::resolved_slice::FeatureDirection::InOut => "inout",
                 }.to_owned()),
                 conjugated: element.conjugated,
+                required_constraint_text: element.required_constraint_text.as_deref().map(str::to_owned),
+                objective_text: element.objective_text.as_deref().map(str::to_owned),
                 state_subaction: element.state_subaction.map(|kind| match kind {
                     sysml_query::resolved_slice::StateSubactionKind::Entry => "entry",
                     sysml_query::resolved_slice::StateSubactionKind::Do => "do",
@@ -1182,6 +1665,16 @@ impl GeneratorModelView {
                     }
                     sysml_query::resolved_slice::DiagramEdgeKind::InitialState => {
                         DiagramEdgeKind::InitialState
+                    }
+                    sysml_query::resolved_slice::DiagramEdgeKind::Traceability(kind) => {
+                        use spec42_generator_protocol::RelationshipKind as Wire;
+                        use sysml_query::resolved_slice::DiagramTraceabilityKind as Owned;
+                        DiagramEdgeKind::Relationship(match kind {
+                            Owned::Satisfy => Wire::Satisfy,
+                            Owned::NotSatisfy => Wire::NotSatisfy,
+                            Owned::Verify => Wire::Verify,
+                            Owned::Derivation => Wire::Derivation,
+                        })
                     }
                     sysml_query::resolved_slice::DiagramEdgeKind::Relationship(kind) => {
                         DiagramEdgeKind::Relationship(
@@ -1536,18 +2029,50 @@ impl GeneratorModelView {
                 })
             })
             .collect::<Result<Vec<_>, ModelQueryError>>()?;
-        let metadata = diagram_metadata(
-            view.kind,
-            &roots,
-            &elements,
-            &relationships,
-            &edges,
-            &scene,
-            browser_rows,
-            port_families,
-        );
+        let rendering = projection
+            .rendering
+            .clone()
+            .map(|rendering| self.diagram_rendering(rendering))
+            .transpose()?;
+        let interconnection_metadata = (view.kind == DiagramViewKind::GeneralView
+            && matches!(
+                rendering,
+                Some(spec42_generator_protocol::DiagramRendering::Supported {
+                    kind: spec42_generator_protocol::DiagramRenderingKind::InterconnectionDiagram,
+                    ..
+                })
+            ))
+        .then(|| {
+            diagram_metadata(
+                DiagramViewKind::InterconnectionView,
+                &roots,
+                &elements,
+                &relationships,
+                &edges,
+                &scene,
+                Vec::new(),
+                port_families.clone(),
+            )
+        });
+        let metadata =
+            if let Some(spec42_generator_protocol::DiagramRendering::Matrix { selection, .. }) =
+                &rendering
+            {
+                grid_metadata(&roots, &elements, &edges, Some(*selection))
+            } else {
+                diagram_metadata(
+                    view.kind,
+                    &roots,
+                    &elements,
+                    &relationships,
+                    &edges,
+                    &scene,
+                    browser_rows,
+                    port_families,
+                )
+            };
         Ok(DiagramViewProjection {
-            schema_version: 1,
+            schema_version: 3,
             model_digest: self.model_digest.clone(),
             view,
             completeness: if reasons.is_empty() {
@@ -1567,6 +2092,18 @@ impl GeneratorModelView {
             edges,
             metadata,
             scene,
+            rendering,
+            element_table: projection
+                .element_table
+                .clone()
+                .map(|table| self.diagram_element_table(table))
+                .transpose()?,
+            textual_notation: projection
+                .textual_fragments
+                .as_deref()
+                .map(|fragments| self.diagram_textual_notation(fragments))
+                .transpose()?,
+            interconnection_metadata,
         })
     }
 
@@ -2012,6 +2549,178 @@ impl GeneratorModelView {
         })
     }
 
+    fn diagram_textual_notation(
+        &self,
+        fragments: &[sysml_query::resolved_slice::DiagramTextualFragment],
+    ) -> Result<String, ModelQueryError> {
+        use language_service::formatting::{format_document_text, FormatOptions};
+        let mut excerpts = Vec::new();
+        for fragment in fragments {
+            // A fragment whose text this publication cannot slice is named, not dropped, and
+            // never fails the view the rest of the notation can still show.
+            let excerpt = self.textual_excerpt(fragment).unwrap_or_else(|| {
+                format!(
+                    "// The source text of an exposed element in {} is unavailable.",
+                    self.model
+                        .document_identity(fragment.source.document)
+                        .unwrap_or("an unknown document")
+                )
+            });
+            excerpts.push(excerpt);
+        }
+        Ok(format_document_text(
+            &excerpts.join("\n\n"),
+            FormatOptions {
+                tab_size: 4,
+                insert_spaces: true,
+            },
+        )
+        .trim_end()
+        .to_owned())
+    }
+
+    /// The authored text of one fragment, without its excluded members. An excluded member goes
+    /// with the indentation before it and the line break after it, so it leaves no blank line.
+    fn textual_excerpt(
+        &self,
+        fragment: &sysml_query::resolved_slice::DiagramTextualFragment,
+    ) -> Option<String> {
+        use language_service::text::position_to_byte_offset;
+        let source = self.model.source_text(fragment.source.document)?;
+        let offset = |position: sysml_query::resolved_slice::TextPosition| {
+            position_to_byte_offset(source, position.line, position.character)
+        };
+        let bytes = source.as_bytes();
+        let mut cursor = offset(fragment.source.range.start)?;
+        let end = offset(fragment.source.range.end)?;
+        let mut excerpt = String::new();
+        for range in &fragment.excluded {
+            let mut excluded_start = offset(range.start)?;
+            let mut excluded_end = offset(range.end)?;
+            let line_start = source[..excluded_start]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            let rest_of_line = source[excluded_end..]
+                .find('\n')
+                .map_or(source.len(), |newline| excluded_end + newline);
+            // A member on lines of its own takes those lines with it.
+            if source[line_start..excluded_start].trim().is_empty()
+                && source[excluded_end..rest_of_line].trim().is_empty()
+            {
+                excluded_start = line_start.max(cursor);
+                excluded_end = (rest_of_line + 1).min(bytes.len()).min(end);
+            }
+            if cursor < excluded_start {
+                excerpt.push_str(source.get(cursor..excluded_start)?);
+            }
+            cursor = cursor.max(excluded_end);
+        }
+        excerpt.push_str(source.get(cursor..end)?);
+        Some(excerpt.trim().to_owned())
+    }
+
+    fn diagram_element_table(
+        &self,
+        table: sysml_query::resolved_slice::DiagramElementTable,
+    ) -> Result<spec42_generator_protocol::DiagramElementTable, ModelQueryError> {
+        use spec42_generator_protocol::{
+            DiagramElementTable, DiagramTableColumn as Wire, DiagramTableRow,
+        };
+        use sysml_query::resolved_slice::DiagramTableColumn as Owned;
+        let columns = table
+            .columns
+            .into_vec()
+            .into_iter()
+            .map(|column| {
+                Ok(match column {
+                    Owned::Identifier => Wire::Identifier,
+                    Owned::Name => Wire::Name,
+                    Owned::Documentation => Wire::Documentation,
+                    Owned::View { view, name } => Wire::View {
+                        view: self.diagram_reference(view)?,
+                        name: name.into(),
+                    },
+                })
+            })
+            .collect::<Result<_, ModelQueryError>>()?;
+        let rows = table
+            .rows
+            .into_vec()
+            .into_iter()
+            .map(|row| {
+                Ok(DiagramTableRow {
+                    element: self.diagram_reference(row.element)?,
+                    source: source_reference(
+                        &row.source,
+                        self.model
+                            .document_identity(row.source.document)
+                            .unwrap_or_default(),
+                    ),
+                    cells: row
+                        .cells
+                        .into_vec()
+                        .into_iter()
+                        .map(|cell| cell.map(String::from))
+                        .collect(),
+                })
+            })
+            .collect::<Result<_, ModelQueryError>>()?;
+        Ok(DiagramElementTable { columns, rows })
+    }
+
+    fn diagram_rendering(
+        &self,
+        rendering: sysml_query::resolved_slice::DiagramRendering,
+    ) -> Result<spec42_generator_protocol::DiagramRendering, ModelQueryError> {
+        use spec42_generator_protocol::{
+            DiagramRendering as Wire, DiagramRenderingKind as WireKind,
+        };
+        use sysml_query::resolved_slice::{
+            DiagramRendering as Owned, DiagramRenderingKind as OwnedKind,
+        };
+        let kind_id = |kind| match kind {
+            OwnedKind::ElementTable => WireKind::ElementTable,
+            OwnedKind::InterconnectionDiagram => WireKind::InterconnectionDiagram,
+            OwnedKind::TreeDiagram => WireKind::TreeDiagram,
+            OwnedKind::TextualNotation => WireKind::TextualNotation,
+            OwnedKind::RelationshipMatrix => WireKind::RelationshipMatrix,
+        };
+        Ok(match rendering {
+            Owned::Supported { target, kind } => Wire::Supported {
+                target: self.diagram_reference(target)?,
+                kind: kind_id(kind),
+            },
+            Owned::Unsupported { target, kind } => Wire::Unsupported {
+                target: self.diagram_reference(target)?,
+                kind: kind.map(kind_id),
+            },
+            Owned::Matrix { target, selection } => {
+                use spec42_generator_protocol::{
+                    DiagramMatrixRelationship as WireRelationship, DiagramMatrixRows as WireRows,
+                };
+                use sysml_query::resolved_slice::{
+                    DiagramMatrixRelationship as OwnedRelationship, DiagramMatrixRows as OwnedRows,
+                };
+                Wire::Matrix {
+                    target: self.diagram_reference(target)?,
+                    selection: spec42_generator_protocol::DiagramMatrixSelection {
+                        relationship: match selection.relationship {
+                            OwnedRelationship::Satisfaction => WireRelationship::Satisfaction,
+                            OwnedRelationship::Verification => WireRelationship::Verification,
+                            OwnedRelationship::Derivation => WireRelationship::Derivation,
+                        },
+                        rows: match selection.rows {
+                            OwnedRows::Source => WireRows::Source,
+                            OwnedRows::Target => WireRows::Target,
+                        },
+                    },
+                }
+            }
+            Owned::Unresolved => Wire::Unresolved,
+            Owned::Ambiguous => Wire::Ambiguous,
+        })
+    }
+
     fn diagram_incomplete_reason(
         &self,
         reason: sysml_query::resolved_slice::DiagramIncompleteReason,
@@ -2081,6 +2790,9 @@ impl GeneratorModelView {
             Owned::ViewFilterUnresolved => DiagramIncompleteReason::ViewFilterUnresolved,
             Owned::ViewFilterAmbiguous => DiagramIncompleteReason::ViewFilterAmbiguous,
             Owned::ViewFilterUnsupported => DiagramIncompleteReason::ViewFilterUnsupported,
+            Owned::ViewRenderingUnresolved => DiagramIncompleteReason::ViewRenderingUnresolved,
+            Owned::ViewRenderingAmbiguous => DiagramIncompleteReason::ViewRenderingAmbiguous,
+            Owned::ViewRenderingUnsupported => DiagramIncompleteReason::ViewRenderingUnsupported,
             Owned::GeometryFactsUnavailable => DiagramIncompleteReason::GeometryFactsUnavailable,
             Owned::SequenceMessageEndpointOutsideLifeline => {
                 DiagramIncompleteReason::SequenceMessageEndpointOutsideLifeline
@@ -2328,20 +3040,49 @@ fn diagram_metadata(
         DiagramViewKind::GeneralView => DiagramViewMetadata::General {
             roots: roots.to_vec(),
         },
-        DiagramViewKind::InterconnectionView => DiagramViewMetadata::Interconnection {
-            parts: ids(&[Metaclass::PartDefinition, Metaclass::PartUsage]),
-            ports: ids(&[
-                Metaclass::PortDefinition,
-                Metaclass::PortUsage,
-                Metaclass::ConjugatedPortDefinition,
-            ]),
-            connectors: ids(&[
-                Metaclass::ConnectionDefinition,
-                Metaclass::ConnectionUsage,
-                Metaclass::BindingConnectorUsage,
-            ]),
-            port_families,
-        },
+        DiagramViewKind::InterconnectionView => {
+            // A `ConnectionDefinition` is a `PartDefinition` (SysML 8.3.13.2), so an exposed
+            // connection or interface definition is the frame its end ports sit on, as an exposed
+            // part definition is. Nested connection definitions stay connectors.
+            let definition_root = |element: &DiagramElement| {
+                matches!(
+                    element.metaclass,
+                    Metaclass::ConnectionDefinition | Metaclass::InterfaceDefinition
+                ) && roots.contains(&element.occurrence)
+            };
+            let parts = elements
+                .iter()
+                .filter(|element| {
+                    matches!(
+                        element.metaclass,
+                        Metaclass::PartDefinition | Metaclass::PartUsage
+                    ) || definition_root(element)
+                })
+                .map(|element| element.occurrence.clone())
+                .collect();
+            let connectors = elements
+                .iter()
+                .filter(|element| {
+                    matches!(
+                        element.metaclass,
+                        Metaclass::ConnectionDefinition
+                            | Metaclass::ConnectionUsage
+                            | Metaclass::BindingConnectorUsage
+                    ) && !definition_root(element)
+                })
+                .map(|element| element.occurrence.clone())
+                .collect();
+            DiagramViewMetadata::Interconnection {
+                parts,
+                ports: ids(&[
+                    Metaclass::PortDefinition,
+                    Metaclass::PortUsage,
+                    Metaclass::ConjugatedPortDefinition,
+                ]),
+                connectors,
+                port_families,
+            }
+        }
         DiagramViewKind::ActionFlowView => {
             // The semantic vocabulary names these kinds as SysML does (`ForkNode`,
             // `AcceptActionUsage`); the generator vocabulary has no variant for some of them
@@ -2408,7 +3149,7 @@ fn diagram_metadata(
                 .collect(),
             rows: browser_rows,
         },
-        DiagramViewKind::GridView => grid_metadata(roots, elements, edges),
+        DiagramViewKind::GridView => grid_metadata(roots, elements, edges, None),
         DiagramViewKind::GeometryView => DiagramViewMetadata::Geometry {
             elements: elements
                 .iter()
@@ -2421,15 +3162,20 @@ fn diagram_metadata(
 
 /// A Grid View as a relationship matrix (SysML v2 9.2.20.2.5): the exposed elements at the
 /// source ends of the relationships between exposed elements are its rows, those at the target
-/// ends its columns, and each relationship a cell. An exposed element without such a
-/// relationship is in neither. Where no relationship joins two exposed elements, the grid is a
+/// ends its columns, and each relationship a cell. Without a selected relationship, an exposed
+/// element without such a relationship is in neither; with one, every exposed element that can
+/// take an end is on that axis, so an empty cell is a relationship that could be added. Where no relationship joins two exposed elements, the grid is a
 /// table with one row for each exposed element. Rows and columns are in declaration order.
 fn grid_metadata(
     roots: &[DiagramOccurrenceIdentity],
     elements: &[DiagramElement],
     edges: &[DiagramEdge],
+    selection: Option<spec42_generator_protocol::DiagramMatrixSelection>,
 ) -> DiagramViewMetadata {
-    use spec42_generator_protocol::{DiagramGridCell, DiagramGridLayout};
+    use spec42_generator_protocol::{
+        DiagramGridCell, DiagramGridLayout, DiagramMatrixRelationship, DiagramMatrixRows,
+        RelationshipKind,
+    };
     let declared = |occurrence: &DiagramOccurrenceIdentity| {
         elements
             .iter()
@@ -2448,11 +3194,31 @@ fn grid_metadata(
     let roots = roots.as_slice();
     let relationships = edges
         .iter()
-        .filter(|edge| matches!(edge.kind, DiagramEdgeKind::Relationship(_)))
-        .filter(|edge| roots.contains(&edge.source_occurrence))
-        .filter(|edge| roots.contains(&edge.target_occurrence))
+        .enumerate()
+        .filter(|(_, edge)| {
+            matches!(
+                (&edge.kind, selection.map(|value| value.relationship)),
+                (DiagramEdgeKind::Relationship(_), None)
+                    | (
+                        DiagramEdgeKind::Relationship(
+                            RelationshipKind::Satisfy | RelationshipKind::NotSatisfy,
+                        ),
+                        Some(DiagramMatrixRelationship::Satisfaction),
+                    )
+                    | (
+                        DiagramEdgeKind::Relationship(RelationshipKind::Verify),
+                        Some(DiagramMatrixRelationship::Verification),
+                    )
+                    | (
+                        DiagramEdgeKind::Relationship(RelationshipKind::Derivation),
+                        Some(DiagramMatrixRelationship::Derivation),
+                    )
+            )
+        })
+        .filter(|(_, edge)| roots.contains(&edge.source_occurrence))
+        .filter(|(_, edge)| roots.contains(&edge.target_occurrence))
         .collect::<Vec<_>>();
-    if relationships.is_empty() {
+    if relationships.is_empty() && selection.is_none() {
         // The elements that declare a relationship are drawn as cells, never as rows.
         let origins = edges
             .iter()
@@ -2470,24 +3236,73 @@ fn grid_metadata(
             cells: Vec::new(),
         };
     }
-    let along = |end: fn(&DiagramEdge) -> &DiagramOccurrenceIdentity| {
+    type EdgeEnd = fn(&DiagramEdge) -> &DiagramOccurrenceIdentity;
+    let metaclass = |root: &DiagramOccurrenceIdentity| {
+        elements
+            .iter()
+            .find(|element| &element.occurrence == root)
+            .map(|element| &element.metaclass)
+    };
+    // A selected relationship can be added to an empty cell, so its axes list every exposed
+    // element that can take that end, not only the ones that already do.
+    let can_be = |root: &DiagramOccurrenceIdentity, source: bool| {
+        use spec42_generator_protocol::Metaclass as M;
+        let requirement = matches!(
+            metaclass(root),
+            Some(&M::RequirementUsage | &M::RequirementDefinition)
+        );
+        match (selection.map(|value| value.relationship), source) {
+            (None, _) => false,
+            (Some(DiagramMatrixRelationship::Derivation), _) => requirement,
+            (Some(_), false) => requirement,
+            (Some(DiagramMatrixRelationship::Verification), true) => matches!(
+                metaclass(root),
+                Some(&M::VerificationCaseUsage | &M::VerificationCaseDefinition)
+            ),
+            // A requirement is satisfied by a feature: a usage that is not itself a requirement
+            // or the declaration of a drawn relationship.
+            (Some(DiagramMatrixRelationship::Satisfaction), true) => {
+                !requirement
+                    && metaclass(root)
+                        .is_some_and(|metaclass| metaclass.as_str().ends_with("Usage"))
+                    && !edges.iter().any(|edge| {
+                        matches!(edge.kind, DiagramEdgeKind::Relationship(_))
+                            && &edge.origin_occurrence == root
+                    })
+            }
+        }
+    };
+    let along = |end: EdgeEnd, source: bool| {
         roots
             .iter()
-            .filter(|root| relationships.iter().any(|edge| end(edge) == *root))
+            .filter(|root| {
+                can_be(root, source) || relationships.iter().any(|(_, edge)| end(edge) == *root)
+            })
             .cloned()
             .collect::<Vec<_>>()
     };
+    let rows_are_targets = selection.is_some_and(|value| value.rows == DiagramMatrixRows::Target);
+    let (row, column): (EdgeEnd, EdgeEnd) = if rows_are_targets {
+        (
+            |edge| &edge.target_occurrence,
+            |edge| &edge.source_occurrence,
+        )
+    } else {
+        (
+            |edge| &edge.source_occurrence,
+            |edge| &edge.target_occurrence,
+        )
+    };
     DiagramViewMetadata::Grid {
         layout: DiagramGridLayout::RelationshipMatrix,
-        rows: along(|edge| &edge.source_occurrence),
-        columns: along(|edge| &edge.target_occurrence),
+        rows: along(row, !rows_are_targets),
+        columns: along(column, rows_are_targets),
         cells: relationships
             .iter()
-            .map(|edge| DiagramGridCell {
-                row: edge.source_occurrence.clone(),
-                column: edge.target_occurrence.clone(),
-                origin: edge.origin_occurrence.clone(),
-                kind: edge.kind.clone(),
+            .map(|(edge_index, edge)| DiagramGridCell {
+                row: row(edge).clone(),
+                column: column(edge).clone(),
+                edge: *edge_index as u32,
             })
             .collect(),
     }
@@ -2546,7 +3361,7 @@ fn diagram_presentation_key(
     let mut hash = Sha256::new();
     hash.update(b"spec42-diagram-presentation-v1\0");
     hash.update(occurrence.stable_key().as_bytes());
-    format!("p:{:x}", hash.finalize())
+    format!("p:{}", lower_hex(&hash.finalize()))
 }
 
 /// The catalog handle of `view` (a boundary token) as one of its diagram kinds.
@@ -2556,14 +3371,43 @@ fn diagram_handle(view: &str, kind: sysml_query::resolved_slice::DiagramViewKind
     hash.update(view.as_bytes());
     hash.update(b"\0");
     hash.update(format!("{:?}", diagram_kind(kind)).as_bytes());
-    format!("h:{:x}", hash.finalize())
+    format!("h:{}", lower_hex(&hash.finalize()))
+}
+
+/// The handle of the default view of `document` as `kind`, in its own hash domain so that it
+/// never equals an element's or an authored view's handle.
+fn default_view_handle(
+    document: &str,
+    kind: sysml_query::resolved_slice::DiagramViewKind,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"spec42-generator-default-view-handle-v1\0");
+    hash.update(document.as_bytes());
+    hash.update(b"\0");
+    hash.update(format!("{:?}", diagram_kind(kind)).as_bytes());
+    format!("h:{}", lower_hex(&hash.finalize()))
+}
+
+/// The name a default view is listed under: the standard view definition it draws as.
+fn default_view_name(kind: sysml_query::resolved_slice::DiagramViewKind) -> &'static str {
+    use sysml_query::resolved_slice::DiagramViewKind as Kind;
+    match kind {
+        Kind::General => "General View",
+        Kind::Interconnection => "Interconnection View",
+        Kind::ActionFlow => "Action Flow View",
+        Kind::StateTransition => "State Transition View",
+        Kind::Sequence => "Sequence View",
+        Kind::Browser => "Browser View",
+        Kind::Grid => "Grid View",
+        Kind::Geometry => "Geometry View",
+    }
 }
 
 fn handle_from_semantic_id(id: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"spec42-generator-handle-v2\0");
     hash.update(id.as_bytes());
-    format!("h:{:x}", hash.finalize())
+    format!("h:{}", lower_hex(&hash.finalize()))
 }
 fn summary_order(a: &ElementSummary, b: &ElementSummary) -> std::cmp::Ordering {
     a.qualified_name
@@ -2643,7 +3487,6 @@ fn diagram_notation_role(kind: ElementKind) -> DiagramNotationRole {
         // Named for the generator vocabulary without a notation of their own: they keep the role
         // the metamodel gives them.
         Metaclass::Namespace
-        | Metaclass::LibraryPackage
         | Metaclass::AcceptActionUsage
         | Metaclass::SendActionUsage
         | Metaclass::ExhibitStateUsage
@@ -2705,7 +3548,10 @@ fn diagram_notation_role(kind: ElementKind) -> DiagramNotationRole {
         | Metaclass::ViewpointDefinition
         | Metaclass::ConjugatedPortDefinition => DiagramNotationRole::Definition,
         Metaclass::ReferenceUsage => DiagramNotationRole::ReferenceUsage,
-        Metaclass::Package | Metaclass::Alias | Metaclass::Import => DiagramNotationRole::Namespace,
+        // A library package is a package (SysML 8.3.2.4) and shares its notation.
+        Metaclass::Package | Metaclass::LibraryPackage | Metaclass::Alias | Metaclass::Import => {
+            DiagramNotationRole::Namespace
+        }
         Metaclass::Comment
         | Metaclass::Documentation
         | Metaclass::MetadataUsage
@@ -2887,6 +3733,31 @@ fn generator_relationship_kind(kind: &str) -> &str {
         "featureTyping" => "typing",
         "subclassification" | "specialization" => "specializes",
         other => other,
+    }
+}
+
+/// Lowercase hexadecimal of a digest; sha2 0.11 digests no longer implement `LowerHex`.
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// The name a default view's layout is filed under: the standard view definition it shows, spelled
+/// here so that the saved files do not depend on how the kind is printed.
+fn default_view_layout_name(kind: DiagramViewKind) -> &'static str {
+    match kind {
+        DiagramViewKind::GeneralView => "GeneralView",
+        DiagramViewKind::InterconnectionView => "InterconnectionView",
+        DiagramViewKind::ActionFlowView => "ActionFlowView",
+        DiagramViewKind::StateTransitionView => "StateTransitionView",
+        DiagramViewKind::SequenceView => "SequenceView",
+        DiagramViewKind::BrowserView => "BrowserView",
+        DiagramViewKind::GridView => "GridView",
+        DiagramViewKind::GeometryView => "GeometryView",
     }
 }
 

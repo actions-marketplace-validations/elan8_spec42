@@ -2107,8 +2107,8 @@ fn bind_statement_with_dotted_feature_chain_operands_resolves_both_ends() {
         "expected an owned bind declaration, got:\n{output}"
     );
     assert!(
-        output.matches("(kind memberAccessOperand)").count() >= 2,
-        "expected both dotted bind operands to lower as memberAccessOperand references, \
+        output.contains("(kind bindSource)") && output.contains("(kind bindTarget)"),
+        "expected dotted bind operands to retain their directional roles, \
          got:\n{output}"
     );
     assert!(
@@ -4809,6 +4809,42 @@ fn metadata_annotations_publish_form_about_and_body_values() {
     assert_eq!(orphan.form, MetadataAnnotationForm::Usage);
 }
 
+/// An annotation binds to each distinct resolved `about` target instead of its owner, once per
+/// target however often it is listed, and to its owner only when no target resolves. The model
+/// projection and the point query publish the same set for every element.
+#[test]
+fn metadata_annotations_bind_once_to_each_about_target_or_to_their_owner() {
+    let uri = "memory://bindings.sysml";
+    let published = detail_publication(
+        &[(
+            uri,
+            "package P {\n\
+             \tmetadata def Tag;\n\
+             \tmetadata def Mark;\n\
+             \tpart front { @Tag; @Mark; metadata inner : Tag about rear; }\n\
+             \tpart rear;\n\
+             \tmetadata both : Tag about front, rear, front;\n\
+             \tmetadata lost : Tag about nowhere;\n\
+             \tpart plain;\n\
+             }",
+        )],
+        ConstructionSchedule::Sequential,
+    );
+    let bound = |path: &str| {
+        let annotations =
+            settled(published.metadata_annotations(identity_of(&published, uri, path)));
+        annotations
+            .iter()
+            .map(|annotation| (annotation.form, annotation.about.len()))
+            .collect::<Vec<_>>()
+    };
+    let member = (MetadataAnnotationForm::AnnotatingMember, 0);
+    let usage = |about| (MetadataAnnotationForm::Usage, about);
+    assert_eq!(bound("P::front"), vec![member, member, usage(3)]);
+    assert_eq!(bound("P::rear"), vec![usage(1), usage(3)]);
+    assert_eq!(bound("P"), vec![usage(1)]);
+    assert!(bound("P::plain").is_empty());
+}
 /// Spec42 issue #201 (L-06): a `comment`'s `Identification` used to be read nowhere -- only its
 /// `locale` and body text were interned as a `DocumentationRecord` keyed by the *owner*
 /// declaration -- so a named comment never became a real, referenceable declaration, and a later
@@ -6900,4 +6936,91 @@ fn referenced_projection_follows_library_types_and_specializations_transitively(
             "Types::Used::payload",
         ]
     );
+}
+
+/// Spec42 #625: the model projection lists each `bind` as a `binding` connector with its two
+/// ends' resolved feature chains, so binds to the same-typed port of different sub-parts stay
+/// distinguishable. The structural `connections` query keeps to `connect` / `interface`.
+#[test]
+fn model_projection_publishes_binding_connectors_with_their_feature_chains() {
+    let published = publication_for(&[(
+        "memory://binds.sysml",
+        "package Repro {\n\
+         \tport def P;\n\
+         \tpart def Source { port o : P; }\n\
+         \tpart def Box {\n\
+         \t\tport o1 : P;\n\
+         \t\tport o2 : P;\n\
+         \t\tpart s1 : Source;\n\
+         \t\tpart s2 : Source;\n\
+         \t\tbind o1 = s1.o;\n\
+         \t\tbind o2 = s2.o;\n\
+         \t\tconnect s1.o to s2.o;\n\
+         \t}\n\
+         }",
+    )]);
+    let projection = settled(published.model_projection(usize::MAX));
+    let kinds: Vec<_> = projection.connectors.iter().map(|c| c.kind).collect();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| **kind == ConnectorKind::Binding)
+            .count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| **kind == ConnectorKind::Connection)
+            .count(),
+        1
+    );
+
+    let roots: Vec<_> = projection
+        .connectors
+        .iter()
+        .filter(|connector| connector.kind == ConnectorKind::Binding)
+        .map(|connector| {
+            assert_eq!(connector.ends.len(), 2, "{connector:?}");
+            // `bind o1 = s1.o`: the plain feature first, then the chain through the sub-part.
+            assert!(matches!(
+                connector.ends[0].endpoint,
+                ConnectorEndpoint::Feature(RelationshipTarget::Resolved(_))
+            ));
+            let ConnectorEndpoint::FeatureChain {
+                root,
+                terminal,
+                authored,
+                path,
+            } = &connector.ends[1].endpoint
+            else {
+                panic!("expected a feature chain, got {:?}", connector.ends);
+            };
+            assert!(matches!(terminal, RelationshipTarget::Resolved(_)));
+            assert_eq!(path.len(), 2);
+            let RelationshipTarget::Resolved(root) = root else {
+                panic!("expected a resolved root, got {root:?}");
+            };
+            (
+                published.qualified_name(*root).map(str::to_owned),
+                authored.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        roots,
+        [
+            (Some("Repro::Box::s1".to_owned()), "s1::o".to_owned()),
+            (Some("Repro::Box::s2".to_owned()), "s2::o".to_owned()),
+        ]
+    );
+
+    // The structural query is unchanged: bindings are not wires.
+    let box_def = identity_of(&published, "memory://binds.sysml", "Repro::Box");
+    let graph = settled(published.connections(box_def));
+    assert!(graph
+        .connectors
+        .iter()
+        .all(|connector| connector.kind == ConnectorKind::Connection));
 }

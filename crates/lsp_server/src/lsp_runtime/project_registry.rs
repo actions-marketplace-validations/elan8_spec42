@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -125,7 +125,7 @@ impl ProjectRegistry {
         };
         // A replaced owner must stop accepting work before its successor can publish. Keeping
         // an old handle alive for a worker does not authorize it to keep notifying the client.
-        for handle in self.handles() {
+        for handle in self.all_handles() {
             let _ = handle.close_session().await;
         }
         let fallback_roots = workspace_roots
@@ -349,6 +349,33 @@ impl ProjectRegistry {
             .collect()
     }
 
+    pub(crate) fn all_handles(&self) -> Vec<WorkspaceHandle> {
+        self.inner
+            .read()
+            .expect("project registry poisoned")
+            .handles
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// The root a document's tool-owned files (`.spec42/`) live under, and whether it is a
+    /// manifest project rather than the editor-root fallback. `None` for a loose document, which
+    /// has no root that stays the same however it is opened.
+    pub(crate) fn tool_root(&self, uri: &Url) -> Option<(PathBuf, bool)> {
+        let roots = self
+            .inner
+            .read()
+            .expect("project registry poisoned")
+            .workspace_roots
+            .clone();
+        let boundary = project_boundary_for_uri(uri, &roots)?;
+        Some((
+            boundary.project_root().to_path_buf(),
+            boundary.project_manifest().is_some(),
+        ))
+    }
+
     pub(crate) fn has_workspace_roots(&self) -> bool {
         !self
             .inner
@@ -531,6 +558,47 @@ impl ProjectRegistry {
             .iter()
             .map(|(root, error)| (root.0.clone(), error.clone()))
             .collect()
+    }
+
+    /// Declared project directory dependencies, including those preventing admission.
+    /// Discovery uses the source authority even when a project has no usable publication.
+    pub(crate) fn declared_library_paths(&self) -> BTreeSet<PathBuf> {
+        let roots = self
+            .inner
+            .read()
+            .expect("project registry poisoned")
+            .handles
+            .keys()
+            .map(|root| root.0.clone())
+            .collect::<Vec<_>>();
+        roots
+            .iter()
+            .filter_map(|root| {
+                sysml_query::source::ProjectSourceScope::declared_library_paths(root).ok()
+            })
+            .flatten()
+            .collect()
+    }
+
+    pub(crate) fn declared_library_topology_changed(paths: &BTreeSet<PathBuf>, uri: &Url) -> bool {
+        let event = crate::common::util::normalize_file_uri(uri);
+        paths.iter().any(|path| {
+            library_root_url(path).is_some_and(|root| {
+                sysml_query::source::uri_under_any(&root, std::slice::from_ref(&event))
+            })
+        })
+    }
+
+    pub(crate) fn is_project_watch_uri(&self, uri: &Url) -> bool {
+        let roots = self
+            .inner
+            .read()
+            .expect("project registry poisoned")
+            .workspace_roots
+            .clone();
+        let uri = crate::common::util::normalize_file_uri(uri);
+        project_boundary_for_uri(&uri, &roots).is_some()
+            || self.existing_handle_for_uri(&uri).is_some()
     }
 
     pub(crate) fn admission_error_for_uri(&self, uri: &Url) -> Option<String> {
@@ -1290,7 +1358,9 @@ mod tests {
     #[test]
     fn library_root_url_matches_normalized_document_uris_under_it() {
         let temp = tempfile::tempdir().unwrap();
-        let lib_dir = temp.path().join("Kernel_Semantic_Library-1.0.0");
+        let lib_dir = temp
+            .path()
+            .join("Kernel_Semantic_Library-1.1.0-dev.20260501");
         fs::create_dir(&lib_dir).unwrap();
         let lib_file = lib_dir.join("Links.kerml");
         fs::write(&lib_file, "package Links;").unwrap();

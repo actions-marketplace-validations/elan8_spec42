@@ -11,6 +11,80 @@ fn kitchen_timer_path() -> PathBuf {
 }
 
 #[test]
+fn cli_model_export_preserves_authored_item_abstractness() {
+    with_isolated_data_dir(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("items.sysml");
+        std::fs::write(
+            &path,
+            "package Pilot { abstract item def AbstractItem; item def ConcreteItem; }",
+        )
+        .unwrap();
+        let output = run_spec42_json(&["model-export", path.to_str().unwrap(), "--format", "json"]);
+        assert_eq!(output["projection"]["envelope"]["complete"], true);
+        let elements = output["projection"]["elements"].as_array().unwrap();
+        for (name, modifiers) in [
+            ("AbstractItem", serde_json::json!(["abstract"])),
+            ("ConcreteItem", serde_json::json!([])),
+        ] {
+            let item = elements
+                .iter()
+                .find(|element| element["name"] == name && element["kind"] == "ItemDefinition")
+                .unwrap_or_else(|| panic!("missing item definition {name}"));
+            assert_eq!(item["modifiers"], modifiers, "{name}");
+        }
+    });
+}
+
+#[test]
+fn cli_model_export_serializes_contextual_unbound_input_names_and_tokens() {
+    with_isolated_data_dir(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollup.sysml");
+        std::fs::write(
+            &path,
+            "package P {
+                part def Component { attribute mass; }
+                part def Architecture {
+                    part left : Component;
+                    part right : Component;
+                    attribute total = left.mass + right.mass;
+                }
+                part candidate : Architecture;
+            }",
+        )
+        .unwrap();
+        let output = run_spec42_json(&["model-export", path.to_str().unwrap(), "--format", "json"]);
+        let elements = output["projection"]["elements"].as_array().unwrap();
+        let element = |name: &str| {
+            elements
+                .iter()
+                .find(|element| element["qualified_name"] == name)
+                .unwrap_or_else(|| panic!("missing projected element {name}"))
+        };
+        let total = &element("P::Architecture::total")["token"];
+        let mass = &element("P::Component::mass")["token"];
+        let evaluation = element("P::candidate")["contextual_evaluations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["element"] == *total)
+            .unwrap();
+        assert_eq!(
+            evaluation["outcome"]["evaluation"],
+            serde_json::json!({
+                "status": "non-constant",
+                "value": null,
+                "unbound_inputs": [
+                    { "authored": "left.mass", "feature": mass },
+                    { "authored": "right.mass", "feature": mass }
+                ]
+            }),
+        );
+    });
+}
+
+#[test]
 fn cli_model_export_serializes_complete_connector_paths() {
     with_isolated_data_dir(|| {
         let directory = tempfile::tempdir().unwrap();
@@ -82,6 +156,59 @@ fn cli_model_export_distinguishes_connections_between_shared_port_definitions() 
                 assert_eq!(hops.first().unwrap(), &endpoint["root"]);
                 assert_eq!(hops.last().unwrap(), &endpoint["terminal"]);
             }
+        }
+    });
+}
+
+/// #625: a `bind` is listed in `projection.connectors` as a `binding` connector, with the
+/// resolved feature chain of its far end, so binds to the same port of different sub-parts differ.
+#[test]
+fn cli_model_export_lists_binding_connectors_with_their_feature_chains() {
+    with_isolated_data_dir(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("binds.sysml");
+        std::fs::write(
+            &path,
+            "package Repro {
+            port def P;
+            part def Source { port o : P; }
+            part def Box {
+                port o1 : P;
+                port o2 : P;
+                part s1 : Source;
+                part s2 : Source;
+                bind o1 = s1.o;
+                bind o2 = s2.o;
+                connect s1.o to s2.o;
+            }
+        }",
+        )
+        .unwrap();
+        let output = run_spec42_json(&["model-export", path.to_str().unwrap(), "--format", "json"]);
+        let connectors = output["projection"]["connectors"].as_array().unwrap();
+        let bindings: Vec<_> = connectors
+            .iter()
+            .filter(|connector| connector["kind"] == "binding")
+            .collect();
+        assert_eq!(bindings.len(), 2, "{connectors:#?}");
+        assert_eq!(connectors.len(), 3);
+        for (binding, (near, far)) in bindings.iter().zip([("o1", "s1"), ("o2", "s2")]) {
+            let ends = binding["ends"].as_array().unwrap();
+            assert_eq!(ends.len(), 2);
+            assert_eq!(ends[0]["endpoint"]["kind"], "feature");
+            assert_eq!(
+                ends[0]["endpoint"]["target"]["qualified_name"],
+                format!("Repro::Box::{near}")
+            );
+            let chain = &ends[1]["endpoint"];
+            assert_eq!(chain["kind"], "feature-chain");
+            assert_eq!(chain["authored"], format!("{far}::o"));
+            assert_eq!(
+                chain["root"]["qualified_name"],
+                format!("Repro::Box::{far}")
+            );
+            assert_eq!(chain["terminal"]["qualified_name"], "Repro::Source::o");
+            assert_eq!(chain["path"].as_array().unwrap().len(), 2);
         }
     });
 }

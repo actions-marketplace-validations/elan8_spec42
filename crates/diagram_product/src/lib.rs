@@ -1,4 +1,4 @@
-//! The schema-12 diagram product: a typed diagram view projection
+//! A typed diagram view projection
 //! (`DiagramViewProjection`, as served by `GeneratorModelView::diagram_view`) normalized into the
 //! JSON document `diagram_draw` renders -- documents, sources and semantic references interned
 //! once and referenced by index.
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use spec42_generator_protocol as model;
 
 /// Version of the product format `diagram_draw` consumes.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// The file name under which generators publish the product.
 pub const ARTIFACT_PATH: &str = "diagram.json";
@@ -27,13 +27,21 @@ type NodeIndex = usize;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DiagramProduct {
+struct DiagramProduct<'a> {
     schema_version: u32,
     model_digest: String,
     documents: Vec<DocumentRecord>,
     sources: Vec<SourceRecord>,
     references: Vec<Value>,
     selected_view: SelectedView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendering: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    element_table: Option<wire::ElementTable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    textual_notation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interconnection_metadata: Option<Value>,
     completeness: Completeness,
     projection: Value,
 }
@@ -75,6 +83,7 @@ enum ReferenceKey {
     Tooling(u8, String),
     Anchor(u8, String, Option<String>, String, [u32; 4]),
     Relationship(u8, String, String, String, u32),
+    DefaultView(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -132,6 +141,21 @@ fn product_json(
         source: normalized.source(&projection.view.source)?,
     };
     let projected = normalized.projection(projection)?;
+    let rendering = projection
+        .rendering
+        .as_ref()
+        .map(|rendering| normalized.rendering(rendering))
+        .transpose()?;
+    let element_table = projection
+        .element_table
+        .as_ref()
+        .map(|table| normalized.element_table(table))
+        .transpose()?;
+    let interconnection_metadata = projection
+        .interconnection_metadata
+        .as_ref()
+        .map(|metadata| normalized.metadata(metadata, &projection.edges))
+        .transpose()?;
     let product = DiagramProduct {
         schema_version: SCHEMA_VERSION,
         model_digest: projection.model_digest.clone(),
@@ -139,6 +163,10 @@ fn product_json(
         sources: normalized.sources,
         references,
         selected_view,
+        rendering,
+        element_table,
+        textual_notation: projection.textual_notation.as_deref(),
+        interconnection_metadata,
         completeness: Completeness {
             status: if reasons.is_empty() {
                 "complete"
@@ -198,7 +226,26 @@ impl NormalizedProduct {
         let mut references = BTreeMap::<ReferenceKey, model::DiagramSemanticReference>::new();
         let mut sources = BTreeMap::<SourceKey, model::SourceReference>::new();
         collect_reference(&mut references, &typed.view.reference);
+        if let Some(
+            model::DiagramRendering::Supported { target, .. }
+            | model::DiagramRendering::Unsupported { target, .. }
+            | model::DiagramRendering::Matrix { target, .. },
+        ) = &typed.rendering
+        {
+            collect_reference(&mut references, target);
+        }
         collect_source(&mut sources, &typed.view.source);
+        if let Some(table) = &typed.element_table {
+            for column in &table.columns {
+                if let model::DiagramTableColumn::View { view, .. } = column {
+                    collect_reference(&mut references, view);
+                }
+            }
+            for row in &table.rows {
+                collect_reference(&mut references, &row.element);
+                collect_source(&mut sources, &row.source);
+            }
+        }
         for reference in &typed.exposed_roots {
             collect_occurrence_references(&mut references, reference);
         }
@@ -254,6 +301,9 @@ impl NormalizedProduct {
             }
         }
         collect_metadata_references(&mut references, &typed.metadata);
+        if let Some(metadata) = &typed.interconnection_metadata {
+            collect_metadata_references(&mut references, metadata);
+        }
         collect_scene_sources(&mut sources, &typed.scene);
         for reason in &typed.incomplete_reasons {
             collect_reason_reference(&mut references, reason);
@@ -476,7 +526,7 @@ impl NormalizedProduct {
             model::DiagramElementTyping::Recovery => json!({ "status": "recovery" }),
             model::DiagramElementTyping::Incomplete => json!({ "status": "incomplete" }),
         };
-        Ok(json!({
+        let mut node = json!({
             "reference": self.reference(&value.reference)?,
             "presentationKey": value.presentation_key,
             "metaclass": value.metaclass.as_str(),
@@ -496,7 +546,14 @@ impl NormalizedProduct {
             "stateSubaction": value.state_subaction,
             "successionGuard": value.succession_guard,
             "featureDirection": value.feature_direction,
-        }))
+        });
+        if let Some(text) = &value.required_constraint_text {
+            node["requiredConstraintText"] = json!(text);
+        }
+        if let Some(text) = &value.objective_text {
+            node["objective"] = json!(text);
+        }
+        Ok(node)
     }
 
     fn relationship(&self, value: &model::DiagramRelationship) -> Result<Value, String> {
@@ -626,19 +683,12 @@ impl NormalizedProduct {
                 "columns": nodes(columns)?,
                 "cells": cells.iter().map(|cell| {
                     // The cell is the edge it names; its kind and navigation are the edge's.
-                    let edge = edges
-                        .iter()
-                        .position(|edge| {
-                            edge.source_occurrence == cell.row
-                                && edge.target_occurrence == cell.column
-                                && edge.origin_occurrence == cell.origin
-                                && edge.kind == cell.kind
-                        })
+                    edges.get(cell.edge as usize)
                         .ok_or_else(|| "grid cell names no projected edge".to_owned())?;
                     Ok(json!({
                         "row": self.node(&cell.row)?,
                         "column": self.node(&cell.column)?,
-                        "edge": edge,
+                        "edge": cell.edge,
                     }))
                 }).collect::<Result<Vec<Value>, String>>()?,
             }),
@@ -646,6 +696,60 @@ impl NormalizedProduct {
                 elements,
                 primitives,
             } => json!({ "elements": nodes(elements)?, "primitives": nodes(primitives)? }),
+        })
+    }
+
+    fn element_table(
+        &self,
+        table: &model::DiagramElementTable,
+    ) -> Result<wire::ElementTable, String> {
+        use model::DiagramTableColumn as Column;
+        use wire::ElementTableColumn as Wire;
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| {
+                Ok(match column {
+                    Column::Identifier => Wire::Identifier,
+                    Column::Name => Wire::Name,
+                    Column::Documentation => Wire::Documentation,
+                    Column::View { view, name } => Wire::View {
+                        reference: self.reference(view)?,
+                        name: name.clone(),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let rows = table
+            .rows
+            .iter()
+            .map(|row| {
+                if row.cells.len() != columns.len() {
+                    return Err("element table row has a mismatched column count".to_owned());
+                }
+                Ok(wire::ElementTableRow {
+                    reference: self.reference(&row.element)?,
+                    source: self.source(&row.source)?,
+                    cells: row.cells.clone(),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(wire::ElementTable { columns, rows })
+    }
+
+    fn rendering(&self, value: &model::DiagramRendering) -> Result<Value, String> {
+        Ok(match value {
+            model::DiagramRendering::Supported { target, kind } => {
+                json!({ "status": "supported", "target": self.reference(target)?, "kind": kind })
+            }
+            model::DiagramRendering::Unsupported { target, kind } => {
+                json!({ "status": "unsupported", "target": self.reference(target)?, "kind": kind })
+            }
+            model::DiagramRendering::Matrix { target, selection } => {
+                json!({ "status": "supported", "target": self.reference(target)?, "kind": "relationship-matrix", "matrix": selection })
+            }
+            model::DiagramRendering::Unresolved => json!({ "status": "unresolved" }),
+            model::DiagramRendering::Ambiguous => json!({ "status": "ambiguous" }),
         })
     }
 
@@ -660,6 +764,15 @@ impl NormalizedProduct {
                 }))).collect::<Result<Vec<Value>, String>>()? })
             }
             model::DiagramIncompleteReason::NonConverged => json!({ "code": "non-converged" }),
+            model::DiagramIncompleteReason::ViewRenderingUnresolved => {
+                json!({ "code": "view-rendering-unresolved" })
+            }
+            model::DiagramIncompleteReason::ViewRenderingAmbiguous => {
+                json!({ "code": "view-rendering-ambiguous" })
+            }
+            model::DiagramIncompleteReason::ViewRenderingUnsupported => {
+                json!({ "code": "view-rendering-unsupported" })
+            }
             model::DiagramIncompleteReason::ExposureUnresolved { exposure } => {
                 json!({ "code": "exposure-unresolved", "exposure": self.reference(exposure)? })
             }
@@ -753,6 +866,10 @@ impl NormalizedProduct {
                 })?,
                 "relationshipKind": relationship_kind.as_str(),
                 "ordinal": ordinal,
+            }),
+            model::DiagramSemanticReference::DefaultView { document } => json!({
+                "kind": "default-view",
+                "document": self.document(document, model::DiagramSourceDomain::Workspace)?,
             }),
         })
     }
@@ -1055,7 +1172,6 @@ fn collect_metadata_references(
             cells.iter().for_each(|cell| {
                 collect_occurrence_references(values, &cell.row);
                 collect_occurrence_references(values, &cell.column);
-                collect_occurrence_references(values, &cell.origin);
             });
         }
         model::DiagramViewMetadata::Geometry {
@@ -1109,6 +1225,9 @@ fn reference_key(value: &model::DiagramSemanticReference) -> ReferenceKey {
             relationship_kind.as_str().to_owned(),
             *ordinal,
         ),
+        model::DiagramSemanticReference::DefaultView { document } => {
+            ReferenceKey::DefaultView(document.clone())
+        }
     }
 }
 
@@ -1131,6 +1250,10 @@ fn reference_document(
             source_domain,
             ..
         } => Some((document, *source_domain)),
+        // A default view is offered for a workspace document.
+        model::DiagramSemanticReference::DefaultView { document } => {
+            Some((document, model::DiagramSourceDomain::Workspace))
+        }
         model::DiagramSemanticReference::ToolingElementId { .. } => None,
     }
 }
@@ -1277,7 +1400,7 @@ mod tests {
 
     fn projection(elements: Vec<model::DiagramElement>) -> model::DiagramViewProjection {
         model::DiagramViewProjection {
-            schema_version: 1,
+            schema_version: 3,
             model_digest: "blake3:model".to_owned(),
             view: model::DiagramViewSummary {
                 handle: "opaque".to_owned(),
@@ -1296,6 +1419,10 @@ mod tests {
                 roots: vec![occurrence("P::root")],
             },
             scene: model::DiagramScene::General,
+            rendering: None,
+            element_table: None,
+            textual_notation: None,
+            interconnection_metadata: None,
         }
     }
 
@@ -1315,6 +1442,8 @@ mod tests {
             multiplicity: None,
             direction: None,
             conjugated: false,
+            required_constraint_text: None,
+            objective_text: None,
             state_subaction: None,
             succession_guard: None,
             feature_direction: None,
@@ -1363,6 +1492,8 @@ mod tests {
             multiplicity: None,
             direction: None,
             conjugated: false,
+            required_constraint_text: None,
+            objective_text: None,
             state_subaction: None,
             succession_guard: None,
             feature_direction: None,
@@ -1445,6 +1576,8 @@ mod tests {
                 multiplicity: None,
                 direction: None,
                 conjugated: false,
+                required_constraint_text: None,
+                objective_text: None,
                 state_subaction: None,
                 succession_guard: None,
                 feature_direction: None,

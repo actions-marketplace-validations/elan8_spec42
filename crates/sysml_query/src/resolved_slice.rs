@@ -5,6 +5,7 @@ use std::fmt;
 use crate::source::Url;
 pub use sysml_resolution::{
     published_relationship_kinds, ContextualExpressionOutcome, PublishedContextualExpression,
+    PublishedUnboundInput,
 };
 
 pub use sysml_resolution::{
@@ -12,56 +13,63 @@ pub use sysml_resolution::{
     ActionDerivedFactOutcome, ActionDerivedFactPrerequisite, AdmittedSourceCounts,
     AffectedDocument, AnalysisEvaluation, AnnotationForm, AnonymousElementReference, AuthoredUnit,
     AuthoredValue, BindingConnector, BindingConnectorCheckKind, BindingConnectorValidationOutcome,
-    BindingConnectorValidationPrerequisite, BuildMeasurements, CompletionImports, Conformance,
-    ConformanceObstacle, ConnectedElement, ConnectorEndpoint, ConnectorKind,
+    BindingConnectorValidationPrerequisite, BindingEndpoint, BuildMeasurements, CompletionImports,
+    Conformance, ConformanceObstacle, ConnectedElement, ConnectorEndpoint, ConnectorKind,
     ContextualEvaluationOutcome, DefinitionUsageDerivedKind, DefinitionUsageDerivedOutcome,
     DefinitionUsageDerivedPrerequisite, DerivationEndpoint, DerivationRelationship,
     DerivedElementOwner, Diagnostic, DiagnosticCategory, DiagnosticCode, DiagnosticLocation,
     DiagnosticOrigin, DiagnosticSeverity, DiagramBrowserMembers, DiagramBrowserRow,
-    DiagramCompartment, DiagramCompartmentKind, DiagramCompartmentProvenance, DiagramEdge,
-    DiagramEdgeKind, DiagramElement, DiagramElementTyping, DiagramEndpointOccurrence,
-    DiagramIncompleteReason, DiagramMembership, DiagramOccurrenceIdentity, DiagramRelationship,
-    DiagramRelationshipEndpoint, DiagramRelationshipKind, DiagramRelationshipTarget, DiagramScene,
-    DiagramSemanticReference, DiagramSequenceCycleStep, DiagramSequenceEndpoint,
-    DiagramSequenceMessage, DiagramSequenceOrder, DiagramSequenceScene, DiagramStateTransition,
+    DiagramCompartment, DiagramCompartmentKind, DiagramCompartmentProvenance, DiagramDefaultView,
+    DiagramEdge, DiagramEdgeKind, DiagramElement, DiagramElementTable, DiagramElementTyping,
+    DiagramEndpointOccurrence, DiagramIncompleteReason, DiagramMatrixRelationship,
+    DiagramMatrixRows, DiagramMatrixSelection, DiagramMembership, DiagramNonstandardView,
+    DiagramOccurrenceIdentity, DiagramProjectedView, DiagramRelationship,
+    DiagramRelationshipEndpoint, DiagramRelationshipKind, DiagramRelationshipTarget,
+    DiagramRendering, DiagramRenderingKind, DiagramScene, DiagramSemanticReference,
+    DiagramSequenceCycleStep, DiagramSequenceEndpoint, DiagramSequenceMessage,
+    DiagramSequenceOrder, DiagramSequenceScene, DiagramStateTransition,
     DiagramStateTransitionScene, DiagramStateVertex, DiagramStateVertexKind,
-    DiagramSuccessionGuard, DiagramTransitionFeature, DiagramViewCatalogEntry, DiagramViewKind,
-    DiagramViewProjection, DocumentId, DocumentToken, Documentation, EffectiveType,
-    EffectiveTypeEntry, EffectiveTypeOrigin, EffectiveTyping,
-    ElementDerivedDocumentationCollection, ElementDetails, ElementDetailsAt, ElementEvaluation,
-    ElementInspection, ElementInspectionAt, ElementKind, ElementModifier, ElementRelationship,
-    ElementSearch, ElementSource, EvaluatedScalar, EvaluationFailure, EvaluationState,
-    ExpectedMeasurement, ExpressionNode, ExpressionNodeKind, ExpressionOperator, ExpressionOutcome,
-    ExpressionResultTyping, FeatureDerivedRelationshipCollection, FeatureDirection,
-    ImplicitRedefinitionRepair, ImportCandidate, ImportChoice, ImportPlan, ImportRemainder,
-    ImportRemainderReason, InheritedFeature, LibraryElementInclusion,
-    LibrarySpecializationAnchorBranch, MembershipFacts, MembershipId, MembershipKind,
-    MembershipRelationship, MembershipRole, MetadataAnnotationForm, MetadataAnnotationValue,
-    MultiplicityBound, MultiplicityFacts, NamespaceDerivedElementCollection,
-    NamespaceImportDerivedElement, NavigationTarget, OccurrenceRole, PortionKind,
-    ProjectedContextualEvaluation, ProjectedElement, ProjectedExposure, ProjectedMultiplicity,
-    ProjectionEnvelope, ProjectionPhase, ProjectionTruncation, PublicationCompleteness,
-    PublicationIdentity, PublicationModelDigest, PublicationObstacle, PublishedConnectionGraph,
-    PublishedConnector, PublishedConnectorEnd, PublishedDiagnostics, PublishedElement,
-    PublishedExpression, PublishedMetadataAnnotation, PublishedModelProjection,
-    QualificationCandidate, QualifiedElementReference, QualifiedReferenceOutcome,
-    QualifiedReferenceTarget, QueryAnswer, QueryOutcome, RedefinitionCheckKind,
-    RedefinitionCheckOutcome, RedefinitionCheckPrerequisite, ReferenceAt, ReferenceRepair,
-    ReferenceRepairOutcome, ReferencedDetails, RelatedLocation, RelationshipFamily,
-    RelationshipOutcome, RelationshipProvenance, RelationshipTarget, RenameOutcome,
-    RepairNamespace, RepairSlot, RequirementConstraintKind, RequirementDerivedFactCollection,
-    RequirementDerivedFactKind, RequirementDerivedFactOutcome, RequirementDerivedFactPrerequisite,
-    RequirementUsageTyping, RequirementVerification, ResolvedUnit, SatisfyEndpoint,
-    SatisfyPolarity, SatisfyRelationship, SourceLocation, SpecializationCheckKind,
-    SpecializationCheckOutcome, SpecializationCheckPrerequisite, SpecializationScope,
-    StateSubactionKind, SubsettingConformance, SymbolEntry, SymbolId, SymbolToken, TextId,
-    TextPosition, TextRange, TriggerKind, TypeDerivedElementCollection, TypeDerivedFactCollection,
-    TypeDerivedFactKind, TypeDerivedFactOutcome, TypeDerivedFactPrerequisite, TypeDerivedFactValue,
+    DiagramSuccessionGuard, DiagramTableColumn, DiagramTableRow, DiagramTextualFragment,
+    DiagramTraceabilityKind, DiagramTransitionFeature, DiagramViewCatalogEntry,
+    DiagramViewDeclaration, DiagramViewKind, DiagramViewProjection, DocumentId, DocumentToken,
+    Documentation, EditPlan, EditRefusal, EditTarget, EffectiveType, EffectiveTypeEntry,
+    EffectiveTypeOrigin, EffectiveTyping, ElementDerivedDocumentationCollection, ElementDetails,
+    ElementDetailsAt, ElementEvaluation, ElementInspection, ElementInspectionAt, ElementKind,
+    ElementModifier, ElementRelationship, ElementSearch, ElementSource, EvaluatedScalar,
+    EvaluationFailure, EvaluationState, ExpectedMeasurement, ExpressionNode, ExpressionNodeKind,
+    ExpressionOperator, ExpressionOutcome, ExpressionResultTyping,
+    FeatureDerivedRelationshipCollection, FeatureDirection, ImplicitRedefinitionRepair,
+    ImportCandidate, ImportChoice, ImportPlan, ImportRemainder, ImportRemainderReason,
+    InheritedFeature, LibraryElementInclusion, LibrarySpecializationAnchorBranch, MembershipFacts,
+    MembershipId, MembershipKind, MembershipRelationship, MembershipRole, MetadataAnnotationForm,
+    MetadataAnnotationValue, MultiplicityBound, MultiplicityFacts,
+    NamespaceDerivedElementCollection, NamespaceImportDerivedElement, NavigationTarget, NewMember,
+    OccurrenceRole, PortionKind, ProjectedContextualEvaluation, ProjectedElement,
+    ProjectedExposure, ProjectedMultiplicity, ProjectionEnvelope, ProjectionPhase,
+    ProjectionTruncation, PublicationCompleteness, PublicationIdentity, PublicationModelDigest,
+    PublicationObstacle, PublishedActionBody, PublishedActionBranch, PublishedActionStep,
+    PublishedConnectionGraph, PublishedConnector, PublishedConnectorEnd, PublishedDiagnostics,
+    PublishedEffect, PublishedElement, PublishedExpression, PublishedGuard,
+    PublishedMetadataAnnotation, PublishedModelProjection, PublishedState, PublishedStateMachine,
+    PublishedTransition, PublishedTrigger, QualificationCandidate, QualifiedElementReference,
+    QualifiedReferenceOutcome, QualifiedReferenceTarget, QueryAnswer, QueryOutcome,
+    RedefinitionCheckKind, RedefinitionCheckOutcome, RedefinitionCheckPrerequisite, ReferenceAt,
+    ReferenceRepair, ReferenceRepairOutcome, ReferencedDetails, RelatedLocation,
+    RelationshipFamily, RelationshipOutcome, RelationshipProvenance, RelationshipTarget,
+    RenameOutcome, RepairNamespace, RepairSlot, RequirementConstraintKind,
+    RequirementDerivedFactCollection, RequirementDerivedFactKind, RequirementDerivedFactOutcome,
+    RequirementDerivedFactPrerequisite, RequirementUsageTyping, RequirementVerification,
+    ResolvedUnit, SatisfyEndpoint, SatisfyPolarity, SatisfyRelationship, SourceLocation,
+    SpecializationCheckKind, SpecializationCheckOutcome, SpecializationCheckPrerequisite,
+    SpecializationScope, StateSubactionKind, SubsettingConformance, SuggestedView, SymbolEntry,
+    SymbolId, SymbolToken, TextId, TextPosition, TextRange, TriggerKind,
+    TypeDerivedElementCollection, TypeDerivedFactCollection, TypeDerivedFactKind,
+    TypeDerivedFactOutcome, TypeDerivedFactPrerequisite, TypeDerivedFactValue,
     TypeDerivedRelationshipCollection, TypeFeaturingCheckKind, TypeFeaturingCheckOutcome,
     TypeFeaturingCheckPrerequisite, TypeReference, UnitResolution, UnsupportedConstruct,
-    UnsupportedConstructId, ValueKind, VerificationOutcome, VerificationRequirement,
-    ViewExposedElements, ViewExposureObstacle, Visibility, VisibilityProvenance, VisibleMemberRef,
-    VisibleMembers,
+    UnsupportedConstructId, UsageKind, ValueKind, VerificationOutcome, VerificationRequirement,
+    ViewExposedElements, ViewExposureObstacle, ViewSuggestion, Visibility, VisibilityProvenance,
+    VisibleMemberRef, VisibleMembers,
 };
 
 pub use sysml_resolution::source::RootDigest;
@@ -80,11 +88,29 @@ pub use sysml_resolution::{EffectiveIdentification, EffectiveName, EffectiveName
 #[derive(Debug)]
 pub struct PublishedModel {
     inner: sysml_resolution::PublishedResolution,
+    source_texts: std::collections::BTreeMap<Box<str>, std::sync::Arc<str>>,
 }
 
 impl PublishedModel {
-    pub(crate) fn from_resolution(inner: sysml_resolution::PublishedResolution) -> Self {
-        Self { inner }
+    pub(crate) fn from_resolution(
+        inner: sysml_resolution::PublishedResolution,
+        documents: &[crate::source::SourceDocument],
+    ) -> Self {
+        let source_texts = documents
+            .iter()
+            .map(|document| (document.uri().as_str().into(), document.content_arc()))
+            .collect();
+        Self {
+            inner,
+            source_texts,
+        }
+    }
+
+    /// The immutable source revision this publication resolved, for source-fidelity presentation.
+    pub fn source_text(&self, document: DocumentId) -> Option<&str> {
+        self.source_texts
+            .get(self.document_identity(document)?)
+            .map(AsRef::as_ref)
     }
 }
 
@@ -319,6 +345,34 @@ impl DiagramQueries<'_> {
         self.model.diagram_view_catalog()
     }
 
+    /// The authored views no standard view definition types, which the catalog cannot draw.
+    pub fn nonstandard_views(&self) -> QueryOutcome<Box<[DiagramNonstandardView]>> {
+        self.model.diagram_nonstandard_views()
+    }
+
+    /// The default views of the workspace documents; see `PublishedResolution::diagram_default_views`.
+    pub fn default_views(&self) -> QueryOutcome<Box<[DiagramDefaultView]>> {
+        self.model.diagram_default_views()
+    }
+
+    /// The `view` usage that declares the default view of `document` as `kind` in the model.
+    pub fn default_view_declaration(
+        &self,
+        document: DocumentId,
+        kind: DiagramViewKind,
+    ) -> QueryOutcome<DiagramViewDeclaration> {
+        self.model.diagram_default_view_declaration(document, kind)
+    }
+
+    /// The default view of `document` as `kind`.
+    pub fn default_view(
+        &self,
+        document: DocumentId,
+        kind: DiagramViewKind,
+    ) -> QueryOutcome<DiagramViewProjection> {
+        self.model.diagram_default_view(document, kind)
+    }
+
     /// The view as its first catalogued kind; see `view_of_kind`.
     pub fn view(&self, identity: SymbolId) -> QueryOutcome<DiagramViewProjection> {
         self.model.diagram_view(identity)
@@ -418,6 +472,14 @@ impl EvaluationQueries<'_> {
     pub fn evaluate(&self, symbol: SymbolId) -> QueryOutcome<ElementEvaluation> {
         self.model.evaluate(symbol)
     }
+
+    /// The inherited and owned expression results settled for this specific context.
+    pub fn contextual_evaluations(
+        &self,
+        context: SymbolId,
+    ) -> QueryOutcome<Box<[ProjectedContextualEvaluation]>> {
+        self.model.contextual_evaluations(context)
+    }
 }
 
 /// Resolved structure of language constructs a consumer interprets rather than validates: the
@@ -450,6 +512,23 @@ impl StructureQueries<'_> {
     /// `None` when `symbol` is not a workspace `connect` / `interface` connector.
     pub fn connector(&self, symbol: SymbolId) -> QueryOutcome<Option<PublishedConnector>> {
         self.model.connector(symbol)
+    }
+
+    /// The states and transitions one state usage or state definition owns directly.
+    ///
+    /// `None` when `symbol` is not a state usage or state definition. Nested states are
+    /// separate machines. An unresolved source, target, trigger or effect stays that
+    /// outcome; it is not omitted.
+    pub fn state_machine(&self, symbol: SymbolId) -> QueryOutcome<Option<PublishedStateMachine>> {
+        self.model.state_machine(symbol)
+    }
+
+    /// The steps one action usage or definition owns, in source order.
+    ///
+    /// `None` when `symbol` is not an action. Conditions and assigned values are the
+    /// settled expression trees. An unmarked `if` branch is not reported as empty.
+    pub fn action_body(&self, symbol: SymbolId) -> QueryOutcome<Option<PublishedActionBody>> {
+        self.model.action_body(symbol)
     }
 }
 
@@ -674,6 +753,32 @@ impl EditQueries<'_> {
         new_name: Option<&str>,
     ) -> RenameOutcome {
         self.model.prepare_rename(document, position, new_name)
+    }
+
+    /// The named definitions a new usage of `kind` may be typed by, by qualified name.
+    pub fn usage_types(&self, kind: UsageKind) -> Box<[SymbolId]> {
+        self.model.usage_types(kind)
+    }
+
+    /// Whether an occurrence path ends at a port or part usage a connection can join.
+    pub fn connectable(&self, path: &[SymbolId]) -> bool {
+        self.model.connectable(path)
+    }
+
+    /// The standard views that fit `subject`, and any authored view that already shows it so.
+    pub fn view_suggestions(&self, subject: SymbolId) -> Box<[ViewSuggestion]> {
+        self.model.view_suggestions(subject)
+    }
+
+    /// Up to `limit` elements to suggest views of in a model without them, each with where its
+    /// name is declared.
+    pub fn suggested_view_subjects(&self, limit: usize) -> Box<[(SymbolId, SourceLocation)]> {
+        self.model.suggested_view_subjects(limit)
+    }
+
+    /// Plan a model edit a view requested. Without `value`, whether the target can be edited.
+    pub fn plan(&self, target: EditTarget, value: Option<&str>) -> Result<EditPlan, EditRefusal> {
+        self.model.plan_edit(target, value)
     }
 
     /// What an editor may offer to repair the unresolved or ambiguous reference at `position`.
@@ -1063,6 +1168,15 @@ impl DebugQueries<'_> {
         self.model.debug().write_diagnostics_sexpr(output)
     }
 
+    pub fn write_diagnostics_with_messages_sexpr(
+        &self,
+        output: &mut dyn fmt::Write,
+    ) -> fmt::Result {
+        self.model
+            .debug()
+            .write_diagnostics_with_messages_sexpr(output)
+    }
+
     pub fn write_navigation_sexpr(&self, output: &mut dyn fmt::Write) -> fmt::Result {
         self.model.debug().write_navigation_sexpr(output)
     }
@@ -1079,6 +1193,10 @@ impl DebugQueries<'_> {
         self.model.debug().write_metadata_annotations_sexpr(output)
     }
 
+    /// Stream canonical directional binding paths for snapshot inspection.
+    pub fn write_binding_paths_sexpr(&self, output: &mut dyn fmt::Write) -> fmt::Result {
+        self.model.debug().write_binding_paths_sexpr(output)
+    }
     pub fn write_connections_sexpr(&self, output: &mut dyn fmt::Write) -> fmt::Result {
         self.model.debug().write_connections_sexpr(output)
     }

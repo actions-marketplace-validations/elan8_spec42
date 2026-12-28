@@ -121,8 +121,41 @@ impl SemanticModelBuilder {
         };
         for element in elements {
             match &element.value {
+                StateDefBodyElement::Dependency(node) => {
+                    self.lower_dependency(document, Some(owner), node)?;
+                }
                 StateDefBodyElement::ExtendedDefinition(node) => {
                     self.lower_extended_definition(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::Package(node) => {
+                    self.lower_package(document, Some(owner), node)?
+                }
+                StateDefBodyElement::LibraryPackage(node) => {
+                    self.lower_library_package(document, Some(owner), node)?
+                }
+                StateDefBodyElement::ItemUsage(node) => {
+                    self.lower_item_usage(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::OccurrenceUsage(node) => {
+                    self.lower_occurrence_usage(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::ConnectionUsage(node) => {
+                    self.lower_connection_usage(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::InterfaceUsage(node) => {
+                    self.lower_interface_usage(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::AllocationUsage(node) => {
+                    self.lower_allocation_usage(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::ViewUsage(node) => {
+                    self.lower_view_usage(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::RenderingUsage(node) => {
+                    self.lower_rendering_usage(document, Some(owner), node)?;
+                }
+                StateDefBodyElement::FlowUsage(node) => {
+                    self.lower_flow_usage(document, owner, node)?;
                 }
                 StateDefBodyElement::ExtendedUsage(node) => {
                     self.lower_extended_usage(document, Some(owner), node)?;
@@ -131,23 +164,13 @@ impl SemanticModelBuilder {
                     self.push_recovery(document, error.span);
                 }
                 StateDefBodyElement::PartUsage(node) => {
-                    // New upstream member kind: kept visible as unsupported rather than dropped.
-                    self.push_unsupported(
-                        document,
-                        UnsupportedFamily::StateDefinitionMember,
-                        node.span,
-                    );
+                    self.lower_part_usage(document, Some(owner), node)?;
                 }
                 StateDefBodyElement::PortUsage(node) => {
                     self.lower_port_usage(document, Some(owner), node)?;
                 }
                 StateDefBodyElement::ConstraintUsage(node) => {
-                    // New upstream member kind: kept visible as unsupported rather than dropped.
-                    self.push_unsupported(
-                        document,
-                        UnsupportedFamily::StateDefinitionMember,
-                        node.span,
-                    );
+                    self.lower_constraint_usage(document, Some(owner), node)?;
                 }
                 StateDefBodyElement::StateUsage(state_usage) => {
                     self.lower_state_usage(document, Some(owner), state_usage)?;
@@ -574,7 +597,11 @@ impl SemanticModelBuilder {
             // source/target/trigger/guard/effect facts are lowered as references.
             DeclarationFacts {
                 short_name,
-                implicit_transition_source,
+                rare: crate::lower::facts::RareDeclarationFacts {
+                    implicit_transition_source,
+                    ..Default::default()
+                }
+                .into_sparse(),
                 ..DeclarationFacts::none()
             },
         )?;
@@ -604,9 +631,11 @@ impl SemanticModelBuilder {
         if let Some(guard) = &node.value.guard {
             // The guard as written is what a state-transition view prints in its label; the
             // expression below is what evaluation uses.
-            self.declaration_facts[declaration.index()].succession_guard = Some(
-                crate::lower::facts::SuccessionGuard::Condition(self.guard_text(document, guard)),
-            );
+            self.declaration_facts[declaration.index()]
+                .rare_mut()
+                .succession_guard = Some(crate::lower::facts::SuccessionGuard::Condition(
+                self.guard_text(document, guard),
+            ));
             let guard_expression = self.push_typed_declaration(
                 document,
                 Some(declaration),
@@ -1155,6 +1184,12 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
         self.lower_state_def_body(document, declaration, &node.value.body)
     }
 

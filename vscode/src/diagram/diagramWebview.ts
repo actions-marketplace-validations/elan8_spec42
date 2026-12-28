@@ -1,3 +1,4 @@
+import { DIAGRAM_EDITING } from "./diagramEditing";
 import { diagramLimitations } from "./diagramLimitations";
 import { populateViewSelect, withExportBackground, type ViewChoice } from "./viewPresentation";
 import { prepareViewData } from "../../diagram-renderer/src/prepare";
@@ -29,7 +30,15 @@ type DrawResponseMessage = {
   viewHandle: string;
   presentationRevision: number;
   svg: string;
+  /** Each drawn node's frame by presentation key, for a view whose nodes can be moved. */
+  frames?: Record<string, NodeFrame>;
 };
+
+/** A drawn node's box in diagram coordinates, and the presentation key of the node it is in. */
+type NodeFrame = { id: string; x: number; y: number; width: number; height: number; parent: string | null };
+
+/** The frames of the drawing on screen, which a dropped node's new place is measured from. */
+let drawnFrames: Record<string, NodeFrame> = {};
 
 type DrawErrorMessage = {
   type: "drawError";
@@ -96,7 +105,27 @@ function onDrawResponse(message: DrawResponseMessage | DrawErrorMessage): void {
     pending.settle(null);
     return;
   }
+  drawnFrames = message.frames ?? {};
   pending.settle(message.svg);
+}
+
+/** The presentation key and frame of the drawn node with this id, when it can be moved. */
+function frameOf(nodeId: string): [string, NodeFrame] | undefined {
+  return Object.entries(drawnFrames).find(([, frame]) => frame.id === nodeId);
+}
+
+/** Report where a dragged node was dropped, relative to the node it is drawn inside. */
+function moveNode(nodeId: string, dx: number, dy: number): void {
+  const found = frameOf(nodeId);
+  if (!found) return;
+  const [key, frame] = found;
+  const parent = frame.parent ? drawnFrames[frame.parent] : undefined;
+  vscode.postMessage({
+    type: "moveNode",
+    node: key,
+    x: Math.round(frame.x + dx - (parent?.x ?? 0)),
+    y: Math.round(frame.y + dy - (parent?.y ?? 0)),
+  });
 }
 
 const canvas = must<HTMLElement>("diagram");
@@ -204,6 +233,7 @@ async function mountPrepared(
     viewport,
     abortSignal: signal,
     onNodeClick: openSource,
+    ...(DIAGRAM_EDITING ? { onNodeMove: moveNode, canMoveNode: (nodeId: string) => frameOf(nodeId) !== undefined } : {}),
     loadBranch: (key) => vscode.postMessage({ type: "loadBranch", key }),
   });
   if (!isCurrentRender(generation, signal)) {
@@ -211,7 +241,56 @@ async function mountPrepared(
     return;
   }
   mounted = { controller: next, product, identity: productIdentity };
+  annotateNodeEdits();
   capturePresentation();
+}
+
+/** The model edits the server accepts on each diagram node, by presentation key. */
+let nodeEdits = new Map<string, Set<string>>();
+
+/**
+ * Give each drawn node the context its VS Code context menu reads: the node's presentation key
+ * and which edits the server accepts on it.
+ */
+function annotateNodeEdits(): void {
+  const nodes = mounted?.product.projection.nodes ?? [];
+  for (const element of canvas.querySelectorAll<SVGElement>("[data-node-id^='n:']")) {
+    const node = nodes[Number(element.getAttribute("data-node-id")?.slice(2))];
+    const edits = node ? nodeEdits.get(node.presentationKey) : undefined;
+    if (!node || !edits?.size) {
+      element.removeAttribute("data-vscode-context");
+      continue;
+    }
+    element.setAttribute("data-vscode-context", JSON.stringify({
+      webviewSection: "diagramNode",
+      preventDefaultContextMenuItems: true,
+      node: node.presentationKey,
+      spec42Rename: edits.has("renameNode"),
+      spec42Delete: edits.has("deleteNode"),
+      spec42AddPart: edits.has("addUsage:part"),
+      spec42AddPort: edits.has("addUsage:port"),
+      spec42AddAttribute: edits.has("addUsage:attribute"),
+      spec42Connect: edits.has("connectFrom"),
+      spec42CreateView: edits.has("createView"),
+    }));
+  }
+  // An edge whose origin is neither of its ends was declared by its own element (a `connect`, a
+  // `satisfy`, a flow): deleting that element deletes the relationship the edge draws.
+  const edges = mounted?.product.projection.edges ?? [];
+  for (const element of canvas.querySelectorAll<SVGElement>("[data-edge-id^='e:']")) {
+    const edge = edges[Number(element.getAttribute("data-edge-id")?.slice(2))];
+    const origin = edge && edge.origin !== edge.source && edge.origin !== edge.target ? nodes[edge.origin] : undefined;
+    if (!origin || !nodeEdits.get(origin.presentationKey)?.has("deleteNode")) {
+      element.removeAttribute("data-vscode-context");
+      continue;
+    }
+    element.setAttribute("data-vscode-context", JSON.stringify({
+      webviewSection: "diagramEdge",
+      preventDefaultContextMenuItems: true,
+      node: origin.presentationKey,
+      spec42Delete: true,
+    }));
+  }
 }
 
 function populateSelect(views: RenderMessage["views"], selectedHandle: string): void {
@@ -333,9 +412,15 @@ async function renderCurrent(message: RenderMessage, generation: number, signal:
   const prepareStarted = performance.now();
   populateSelect(message.views, message.selectedHandle);
   setStatus(message.header, message.error);
+  closeTableEditorFor(message.selectedHandle);
+  showTableEditActions([]);
+  matrixCellsEditable = false;
+  nodeEdits = new Map();
 
   if (message.placeholder) {
     showLimitations();
+    // A failed or empty panel offers no views of the model it no longer shows.
+    if (!message.loading) showViewSuggestions([]);
     if (!isCurrentRender(generation, signal)) return;
     clearRenderState();
     canvas.replaceChildren(message.loading ? withLoading(message.placeholder) : withText(message.placeholder));
@@ -355,6 +440,16 @@ async function renderCurrent(message: RenderMessage, generation: number, signal:
   }
 
   showLimitations(product, message.selectedHandle);
+  if (!message.error) applyEditAffordances(message.selectedHandle, product.modelDigest);
+  const rendering = product.rendering?.status;
+  if (rendering && rendering !== "supported") {
+    if (!isCurrentRender(generation, signal)) return;
+    clearRenderState();
+    const limitation = diagramLimitations(product).find(reason => reason.code === `view-rendering-${rendering}`);
+    canvas.replaceChildren(withText(limitation?.explanation ?? "The selected rendering is unavailable."));
+    progress.webviewPrepareMs = performance.now() - prepareStarted;
+    return "unavailable";
+  }
   if (isEmptyIncompleteDiagramProduct(product)) {
     if (!isCurrentRender(generation, signal)) return;
     clearRenderState();
@@ -489,7 +584,106 @@ async function exportImage(format: "svg" | "png", transparent: boolean): Promise
 
 viewSelect.addEventListener("change", () => {
   updateSelectedViewInfo();
+  closeTableEditorFor(viewSelect.value);
   vscode.postMessage({ type: "switchView", handle: viewSelect.value });
+});
+
+const tableEditor = must<HTMLDialogElement>("table-edit-editor");
+const tableEditText = must<HTMLTextAreaElement>("table-edit-text");
+const tableEditError = must<HTMLElement>("table-edit-error");
+const tableEditSave = must<HTMLButtonElement>("table-edit-save");
+const tableEditCancel = must<HTMLButtonElement>("table-edit-cancel");
+let tableEditId: number | undefined;
+/** The view the open table editor edits; switching to another view closes it. */
+let tableEditView: string | undefined;
+
+function closeTableEditorFor(view: string): void {
+  if (tableEditor.open && tableEditView !== undefined && tableEditView !== view) tableEditor.close();
+}
+
+/** The table edit actions, each shown only when the server accepts at least one such edit. */
+const tableEditActions = {
+  name: "edit-name", shortName: "edit-short-name", documentation: "edit-documentation", featureValue: "edit-value",
+  addRow: "edit-add-row", delete: "edit-delete",
+} as const;
+
+function showTableEditActions(kinds: readonly string[]): void {
+  for (const [kind, id] of Object.entries(tableEditActions)) must<HTMLButtonElement>(id).hidden = !kinds.includes(kind);
+}
+
+for (const [kind, id] of Object.entries(tableEditActions)) {
+  must<HTMLButtonElement>(id).addEventListener("click", () => vscode.postMessage({ type: "editTable", kind }));
+}
+
+type ViewSubject = { name: string; uri: string; range: { start: { line: number; character: number } }; views: string[] };
+
+/** A model without authored views offers views of its main elements, one button each. */
+function showViewSuggestions(subjects: readonly ViewSubject[]): void {
+  const host = must<HTMLElement>("view-suggestions");
+  host.replaceChildren();
+  host.hidden = subjects.length === 0;
+  if (subjects.length === 0) return;
+  const intro = document.createElement("span");
+  intro.textContent = "This model declares no views yet. Create a view of:";
+  host.appendChild(intro);
+  for (const subject of subjects) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = subject.name;
+    button.title = subject.views.join(", ");
+    button.addEventListener("click", () => vscode.postMessage({
+      type: "createViewAt", uri: subject.uri, line: subject.range.start.line, character: subject.range.start.character,
+    }));
+    host.appendChild(button);
+  }
+}
+
+/** Whether the server accepts toggling cells of the current relationship matrix. */
+let matrixCellsEditable = false;
+
+/** The edits the server last offered, kept so a re-render of the same view and model keeps them. */
+type EditAffordances = { handle: string; digest: string; kinds: string[]; targets: { kind: string; node?: string; usage?: string }[] };
+let editAffordances: EditAffordances | undefined;
+
+function applyEditAffordances(handle: string, digest: string): void {
+  if (editAffordances?.handle !== handle || editAffordances.digest !== digest) return;
+  showTableEditActions(editAffordances.kinds);
+  matrixCellsEditable = editAffordances.kinds.includes("matrixCell");
+  nodeEdits = new Map();
+  for (const target of editAffordances.targets) {
+    if (target.node === undefined) continue;
+    const edits = nodeEdits.get(target.node) ?? new Set<string>();
+    edits.add(target.usage ? `${target.kind}:${target.usage}` : target.kind);
+    nodeEdits.set(target.node, edits);
+  }
+}
+
+// Double-clicking a relationship matrix cell adds or removes the relationship it stands for.
+canvas.addEventListener("dblclick", (event) => {
+  if (!matrixCellsEditable) return;
+  const cell = (event.target as Element | null)?.closest?.(".grid-relationship-matrix-cell");
+  const row = Number(cell?.getAttribute("data-row-index"));
+  const column = Number(cell?.getAttribute("data-column-index"));
+  if (!cell || !Number.isInteger(row) || !Number.isInteger(column)) return;
+  event.preventDefault();
+  vscode.postMessage({ type: "toggleMatrixCell", row, column });
+});
+must<HTMLFormElement>("table-edit-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (tableEditId === undefined || tableEditSave.disabled) return;
+  tableEditError.textContent = "";
+  tableEditSave.disabled = tableEditCancel.disabled = true;
+  vscode.postMessage({ type: "saveTableEdit", id: tableEditId, text: tableEditText.value });
+});
+tableEditCancel.addEventListener("click", () => tableEditor.close());
+tableEditor.addEventListener("cancel", (event) => {
+  if (tableEditSave.disabled) event.preventDefault();
+});
+tableEditor.addEventListener("close", () => {
+  if (tableEditId !== undefined) {
+    vscode.postMessage({ type: "cancelTableEdit", id: tableEditId });
+    tableEditId = undefined;
+  }
 });
 
 window.addEventListener("message", (event: MessageEvent) => {
@@ -512,6 +706,37 @@ window.addEventListener("message", (event: MessageEvent) => {
     }
   } else if (message.type === "busy") {
     document.body.classList.toggle("busy", Boolean((message as { busy?: unknown }).busy));
+  } else if (message.type === "viewSuggestions") {
+    showViewSuggestions((message as { subjects: ViewSubject[] }).subjects);
+  } else if (message.type === "tableEditAffordances") {
+    editAffordances = message as EditAffordances;
+    // A render still queued applies them once it has drawn this view and model.
+    if (currentProduct) {
+      applyEditAffordances(viewSelect.value, currentProduct.modelDigest);
+      annotateNodeEdits();
+    }
+  } else if (message.type === "tableEditor") {
+    const edit = message as { id: number; name: string; text: string; kind: string };
+    tableEditId = edit.id;
+    tableEditView = viewSelect.value;
+    must<HTMLElement>("table-edit-title").textContent = edit.name;
+    tableEditText.value = edit.text;
+    tableEditText.rows = edit.kind === "documentation" ? 8 : 1;
+    tableEditText.setAttribute("aria-label", edit.kind === "name" || edit.kind === "addRow" ? "Name" : edit.kind === "shortName" ? "Identifier"
+      : edit.kind === "documentation" ? "Documentation" : "Value");
+    tableEditError.textContent = "";
+    tableEditSave.disabled = tableEditCancel.disabled = false;
+    if (!tableEditor.open) tableEditor.showModal();
+    tableEditText.focus();
+  } else if (message.type === "tableEditResult") {
+    const result = message as { id: number; error?: string };
+    if (result.id !== tableEditId) return;
+    tableEditSave.disabled = tableEditCancel.disabled = false;
+    if (result.error) {
+      tableEditError.textContent = result.error;
+    } else {
+      tableEditor.close();
+    }
   } else if (message.type === "drawResponse" || message.type === "drawError") {
     onDrawResponse(message as DrawResponseMessage | DrawErrorMessage);
   }

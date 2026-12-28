@@ -2,7 +2,7 @@
 //!
 //! Every rule here reads what [`super::expression`] settled -- an evaluation state, a unit's
 //! resolution, the measurement reference a type requires -- and asks a specialization question
-//! about it. None of them reads authored text, compares a type by name, or re-resolves anything.
+//! about it. The pinned standard-library exceptions affect reporting only.
 //!
 //! # What the legacy check did instead
 //!
@@ -21,10 +21,10 @@
 
 use crate::check::conformance;
 use crate::index::expressions::conforms;
+use crate::index::expressions::owner_path_matches;
 use crate::index::expressions::RequiredMeasurement;
 use crate::index::expressions::UnitOutcome;
 use crate::index::types::TypeIndex;
-use crate::lower::facts::ExpressionOperandRole;
 use crate::lower::facts::FilterForm;
 use crate::lower::facts::ParameterDirection;
 use crate::model::element_kind::element_kind;
@@ -67,6 +67,17 @@ pub(crate) fn comparable(types: &TypeIndex, left: DeclarationId, right: Declarat
     conforms(types, left, right) || conforms(types, right, left)
 }
 
+struct ValueTypeConflict {
+    severity: DiagnosticSeverity,
+    actual: ValueType,
+    expected: DeclarationId,
+}
+
+enum ValueType {
+    Types(Box<[DeclarationId]>),
+    MeasuredQuantity,
+}
+
 impl<D> SemanticModel<D> {
     /// Appends every expression-conformance diagnostic authored in `document`.
     ///
@@ -76,16 +87,53 @@ impl<D> SemanticModel<D> {
         &self,
         document: DocumentIdx,
         declared: &[DeclarationId],
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
-        self.collect_value_conformance(document, diagnostics)?;
-        self.collect_assignment_time_variation(document, diagnostics)?;
+        self.collect_value_conformance(document, buckets, diagnostics)?;
+        self.collect_assignment_time_variation(document, buckets, diagnostics)?;
         self.collect_unit_conformance(document, diagnostics)?;
+        if let Some(mismatches) = self.physical_dimensions.mismatches.get(&document) {
+            for mismatch in mismatches {
+                let name = |id| {
+                    self.storage
+                        .declaration_facts(id)
+                        .and_then(|facts| facts.short_name.resolved())
+                        .and_then(|name| self.storage.symbol(name))
+                        .unwrap_or_else(|| self.display_name(id))
+                        .to_owned()
+                };
+                diagnostics.push(Diagnostic {
+                    payload: None,
+                    message: format!(
+                        "Operator '{}' combines incompatible quantity dimensions {} and {}.",
+                        mismatch.operator.as_str(),
+                        mismatch.left.display(name),
+                        mismatch.right.display(name),
+                    )
+                    .into(),
+                    code: DiagnosticCode::IncompatibleQuantityDimensions,
+                    severity: DiagnosticSeverity::Warning,
+                    origin: DiagnosticOrigin::Semantic,
+                    subject: self.symbol_id(mismatch.declaration),
+                    location: DiagnosticLocation {
+                        document: writer::document_identity(self, document).into(),
+                        range: document_range(&self.storage, document, &mismatch.span)?,
+                    },
+                    related: Box::default(),
+                });
+            }
+        }
         self.collect_boolean_expressions(document, declared, diagnostics)?;
         self.collect_invocation_arity(document, diagnostics)?;
         self.collect_invocation_instantiated_types(document, diagnostics)?;
-        self.collect_feature_reference_referents(document, diagnostics)?;
-        self.collect_instantiation_argument_redefinitions(document, diagnostics)?;
+        self.collect_feature_reference_referents(document, buckets, diagnostics)?;
+        self.collect_instantiation_argument_redefinitions(
+            document,
+            declared,
+            buckets,
+            diagnostics,
+        )?;
         self.collect_trigger_invocation_arguments(document, diagnostics)?;
         Ok(())
     }
@@ -103,26 +151,23 @@ impl<D> SemanticModel<D> {
     /// and what the receiving feature is typed by -- so they differ only in where the receiving
     /// feature comes from and where the diagnostic is reported.
     ///
-    /// Unit-bearing values have no scalar datatype and are checked by dimension instead. Bare
-    /// scalar values still have to satisfy the receiving feature's types, including quantity types.
+    /// A measured quantity cannot bind a scalar datatype. Quantity-typed receivers also check
+    /// unit compatibility. Bare scalar values have to satisfy the receiving feature's types.
     /// A value written as an expression body (`default {true}`) is an Expression, not a scalar, and
     /// is not compared.
     pub(crate) fn collect_value_conformance(
         &self,
         document: DocumentIdx,
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
-        for value in self.storage.feature_values.iter() {
-            let declaration = self
-                .storage
-                .declaration(value.declaration)
-                .ok_or(ResolutionError::InvalidStorage)?;
+        for &value in buckets.feature_values {
             // An expression body binds the feature to the Expression, whose type is not the
             // scalar type of the result it evaluates to.
-            if declaration.document != document || value.is_expression_body {
+            if value.is_expression_body {
                 continue;
             }
-            let Some(severity) = self.value_type_conflict(value.declaration, value.declaration)
+            let Some(conflict) = self.value_type_conflict(value.declaration, value.declaration)
             else {
                 continue;
             };
@@ -134,9 +179,9 @@ impl<D> SemanticModel<D> {
             };
             diagnostics.push(Diagnostic {
                 payload: None,
-                message: code.describe().into(),
+                message: self.value_type_message(value.declaration, &conflict),
                 code,
-                severity,
+                severity: conflict.severity,
                 origin: DiagnosticOrigin::Semantic,
                 subject: self.symbol_id(value.declaration),
                 location: DiagnosticLocation {
@@ -154,7 +199,7 @@ impl<D> SemanticModel<D> {
             });
         }
 
-        for (index, reference) in self.storage.references.iter().enumerate() {
+        for &(id, reference) in buckets.references {
             if reference.kind != ReferenceKind::AssignTarget {
                 continue;
             }
@@ -162,25 +207,19 @@ impl<D> SemanticModel<D> {
                 .storage
                 .declaration(reference.source)
                 .ok_or(ResolutionError::InvalidStorage)?;
-            if source.document != document {
-                continue;
-            }
-            let id =
-                AuthoredReferenceId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
             // Only a settled target carries a type to judge. An unresolved or ambiguous left-hand
             // side is already its own published diagnostic.
             let Some(ResolutionStatus::Resolved(target)) = self.resolution.outcome(id) else {
                 continue;
             };
-            if self.value_type_conflict(reference.source, target).is_none() {
+            let Some(conflict) = self.value_type_conflict(reference.source, target) else {
                 continue;
-            }
+            };
+            let code = DiagnosticCode::AssignmentValueIncompatible;
             diagnostics.push(Diagnostic {
                 payload: None,
-                message: DiagnosticCode::AssignmentValueIncompatible
-                    .describe()
-                    .into(),
-                code: DiagnosticCode::AssignmentValueIncompatible,
+                message: self.value_type_message(target, &conflict),
+                code,
                 severity: DiagnosticSeverity::Warning,
                 origin: DiagnosticOrigin::Semantic,
                 subject: self.symbol_id(reference.source),
@@ -207,9 +246,10 @@ impl<D> SemanticModel<D> {
     pub(crate) fn collect_assignment_time_variation(
         &self,
         document: DocumentIdx,
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
-        for (index, reference) in self.storage.references.iter().enumerate() {
+        for &(id, reference) in buckets.references {
             if reference.kind != ReferenceKind::AssignTarget {
                 continue;
             }
@@ -217,11 +257,6 @@ impl<D> SemanticModel<D> {
                 .storage
                 .declaration(reference.source)
                 .ok_or(ResolutionError::InvalidStorage)?;
-            if source.document != document {
-                continue;
-            }
-            let id =
-                AuthoredReferenceId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
             let Some(ResolutionStatus::Resolved(target)) = self.resolution.outcome(id) else {
                 continue;
             };
@@ -261,11 +296,12 @@ impl<D> SemanticModel<D> {
         &self,
         expression: DeclarationId,
         receiver: DeclarationId,
-    ) -> Option<DiagnosticSeverity> {
-        let row = self.resolved_expressions.body(expression).or_else(|| {
-            self.resolved_expressions
-                .body(self.value_expression(expression)?)
-        });
+    ) -> Option<ValueTypeConflict> {
+        let value_expression = self.value_expression(expression).unwrap_or(expression);
+        let row = self
+            .resolved_expressions
+            .body(expression)
+            .or_else(|| self.resolved_expressions.body(value_expression));
         if let Some(row) = row {
             if self.is_reference_value_receiver(receiver) {
                 let structural = row
@@ -277,19 +313,36 @@ impl<D> SemanticModel<D> {
                     }
                     _ => None,
                 };
-                if let Some(severity) = more_severe(structural, typed) {
-                    return Some(severity);
+                if let Some(conflict) = more_severe(structural, typed) {
+                    return Some(conflict);
                 }
             }
-            let literal = row
+            let root = row
                 .root
                 .and_then(|root| row.nodes.get(root as usize))
-                .is_some_and(|node| {
-                    matches!(
-                        node.kind,
-                        crate::index::resolved_expressions::RawExpressionNodeKind::Literal(_)
-                    )
-                });
+                .map(|node| &node.kind);
+            use crate::expression::RawExpressionNodeKind::Literal;
+            if matches!(root, Some(Literal(EvaluatedScalar::Quantity { .. })))
+                && self
+                    .expressions
+                    .units(value_expression)
+                    .iter()
+                    .any(|unit| matches!(unit.outcome, UnitOutcome::Resolved { .. }))
+            {
+                if let Some((expected, _)) = self
+                    .types
+                    .effective_types(receiver)
+                    .iter()
+                    .find(|(target, _)| self.is_scalar_datatype(*target))
+                {
+                    return Some(ValueTypeConflict {
+                        severity: DiagnosticSeverity::Error,
+                        actual: ValueType::MeasuredQuantity,
+                        expected: *expected,
+                    });
+                }
+            }
+            let literal = matches!(root, Some(Literal(_)));
             if !literal {
                 if let crate::index::expression_typing::RawResultTyping::Resolved(actual) =
                     &row.result_typing
@@ -299,25 +352,14 @@ impl<D> SemanticModel<D> {
                     // not a directional test of their declared nominal result types.
                     // Defaults are FeatureValues too: their result must satisfy the receiving
                     // feature's type even though invocation decides whether they are applied.
-                    let scalar_anchors = [
-                        self.expressions.anchors.boolean,
-                        self.expressions.anchors.string,
-                        self.expressions.anchors.real,
-                        self.expressions.anchors.integer,
-                    ];
                     let mut declared = self
                         .types
                         .effective_types(receiver)
                         .iter()
-                        .filter(|(target, _)| {
-                            scalar_anchors
-                                .iter()
-                                .flatten()
-                                .any(|anchor| conforms(&self.types, *target, *anchor))
-                        })
+                        .filter(|(target, _)| self.is_scalar_datatype(*target))
                         .peekable();
                     if declared.peek().is_some() {
-                        let mut narrowing = false;
+                        let mut narrowing = None;
                         for (target, _) in declared {
                             if actual
                                 .iter()
@@ -329,31 +371,114 @@ impl<D> SemanticModel<D> {
                                 .iter()
                                 .any(|actual| conforms(&self.types, *target, *actual))
                             {
-                                return Some(DiagnosticSeverity::Error);
+                                return Some(ValueTypeConflict {
+                                    severity: DiagnosticSeverity::Error,
+                                    actual: ValueType::Types(actual.clone()),
+                                    expected: *target,
+                                });
                             }
-                            narrowing = true;
+                            narrowing.get_or_insert(*target);
                         }
                         // A broader numeric result does not prove an invalid value. Library
                         // constraints can establish Natural/Positive refinements that this
                         // nominal checker does not yet prove; report that uncertainty as a warning.
-                        return narrowing.then_some(DiagnosticSeverity::Warning);
+                        return narrowing.map(|expected| ValueTypeConflict {
+                            severity: DiagnosticSeverity::Warning,
+                            actual: ValueType::Types(actual.clone()),
+                            expected,
+                        });
                     }
                 }
             }
         }
         let value = self.evaluated_value(expression)?;
         let value_type = self.expressions.scalar_type(&value)?;
-        let mut declared = self
+        let (expected, _) = self
             .types
             .effective_types(receiver)
             .iter()
-            .map(|(target, _)| *target)
-            .peekable();
-        declared.peek()?;
+            .find(|(target, _)| !comparable(&self.types, *target, value_type))?;
         // Effective typings are simultaneous constraints. A broad inherited type such as
         // Anything must not make an incompatible, more specific typing disappear.
-        (!declared.all(|target| comparable(&self.types, target, value_type)))
-            .then_some(DiagnosticSeverity::Error)
+        Some(ValueTypeConflict {
+            severity: DiagnosticSeverity::Error,
+            actual: ValueType::Types(Box::new([value_type])),
+            expected: *expected,
+        })
+    }
+
+    fn value_type_message(
+        &self,
+        receiver: DeclarationId,
+        conflict: &ValueTypeConflict,
+    ) -> Box<str> {
+        let receiver = self
+            .effective_name(receiver)
+            .or_else(|| self.effective_short_name(receiver))
+            .map(|name| format!("feature '{name}'"))
+            .unwrap_or_else(|| "the receiving feature".into());
+        let expected = self
+            .symbol_id(conflict.expected)
+            .and_then(|ty| self.symbol_element_qualified_name(ty));
+        let actual = match &conflict.actual {
+            ValueType::Types(types) => {
+                // Every type or none: naming only the named ones would present part of the
+                // value's type as all of it.
+                let names = types
+                    .iter()
+                    .map(|ty| {
+                        self.symbol_id(*ty)
+                            .and_then(|ty| self.symbol_element_qualified_name(ty))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|names| !names.is_empty());
+                names.map(|names| format!("has type {}", names.join(" & ")))
+            }
+            ValueType::MeasuredQuantity => Some("is a measured quantity".into()),
+        };
+        // A warning is a conflict this check could not rule out, not one it proved.
+        if conflict.severity == DiagnosticSeverity::Warning {
+            return match (actual, expected) {
+                (Some(actual), Some(expected)) => format!(
+                    "The value {actual}, which is not proven to conform to {expected}, as \
+                     {receiver} expects."
+                )
+                .into(),
+                (_, Some(expected)) => format!(
+                    "The value is not proven to conform to {expected}, as {receiver} expects."
+                )
+                .into(),
+                (_, None) => {
+                    format!("The value is not proven to be compatible with {receiver}.").into()
+                }
+            };
+        }
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => {
+                format!("The value {actual}, but {receiver} expects {expected}.").into()
+            }
+            (Some(actual), None) => {
+                format!("The value {actual}, which is incompatible with {receiver}.").into()
+            }
+            (None, Some(expected)) => {
+                format!("The value is incompatible with {receiver}, which expects {expected}.")
+                    .into()
+            }
+            (None, None) => format!("The value is incompatible with {receiver}.").into(),
+        }
+    }
+
+    fn is_scalar_datatype(&self, target: DeclarationId) -> bool {
+        let anchors = &self.expressions.anchors;
+        [
+            anchors.boolean,
+            anchors.string,
+            anchors.real,
+            anchors.integer,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|anchor| conforms(&self.types, target, anchor))
     }
 
     fn is_reference_value_receiver(&self, receiver: DeclarationId) -> bool {
@@ -386,6 +511,17 @@ impl<D> SemanticModel<D> {
         context: crate::index::expression_typing::ReferenceContext,
         reference: Option<AuthoredReferenceId>,
     ) -> Option<DiagnosticSeverity> {
+        self.reference_value_type_finding(actual, receiver, context, reference)
+            .map(|conflict| conflict.severity)
+    }
+
+    fn reference_value_type_finding(
+        &self,
+        actual: DeclarationId,
+        receiver: DeclarationId,
+        context: crate::index::expression_typing::ReferenceContext,
+        reference: Option<AuthoredReferenceId>,
+    ) -> Option<ValueTypeConflict> {
         if self.specialization_hierarchy_is_unsettled(actual) {
             return None;
         }
@@ -400,7 +536,7 @@ impl<D> SemanticModel<D> {
         row: &crate::expression::ResolvedExpressionRow,
         node: u32,
         receiver: DeclarationId,
-    ) -> Option<DiagnosticSeverity> {
+    ) -> Option<ValueTypeConflict> {
         use crate::expression::RawExpressionNodeKind;
         match row.nodes.get(node as usize).map(|node| &node.kind) {
             Some(RawExpressionNodeKind::FeatureReference {
@@ -409,7 +545,7 @@ impl<D> SemanticModel<D> {
                 ..
             }) => {
                 let expression = self.value_expression(receiver)?;
-                self.reference_value_type_conflict(
+                self.reference_value_type_finding(
                     *target,
                     receiver,
                     crate::index::expression_typing::ReferenceContext::Authored(expression),
@@ -443,7 +579,7 @@ impl<D> SemanticModel<D> {
         &self,
         actual: &[DeclarationId],
         receiver: DeclarationId,
-    ) -> Option<DiagnosticSeverity> {
+    ) -> Option<ValueTypeConflict> {
         if actual.is_empty()
             || self.specialization_hierarchy_is_unsettled(receiver)
             || actual
@@ -452,7 +588,7 @@ impl<D> SemanticModel<D> {
         {
             return None;
         }
-        let mut finding = None;
+        let mut warning = None;
         for (expected, _) in self.types.effective_types(receiver).iter() {
             if !actual.iter().all(|actual| {
                 self.conformance(
@@ -469,11 +605,19 @@ impl<D> SemanticModel<D> {
                 .iter()
                 .any(|actual| self.types_are_disjoint(*actual, *expected))
             {
-                return Some(DiagnosticSeverity::Error);
+                return Some(ValueTypeConflict {
+                    severity: DiagnosticSeverity::Error,
+                    actual: ValueType::Types(actual.into()),
+                    expected: *expected,
+                });
             }
-            finding = Some(DiagnosticSeverity::Warning);
+            warning.get_or_insert(*expected);
         }
-        finding
+        warning.map(|expected| ValueTypeConflict {
+            severity: DiagnosticSeverity::Warning,
+            actual: ValueType::Types(actual.into()),
+            expected,
+        })
     }
 
     /// Whether two types provably share no instance: a class and a data type (KerML 7.4.6.1),
@@ -568,7 +712,10 @@ impl<D> SemanticModel<D> {
                 // did not supply.
                 UnitOutcome::UnsupportedExpression | UnitOutcome::CatalogUnavailable => {}
                 UnitOutcome::Unresolved => {}
-                UnitOutcome::Resolved { dimensions, .. } => {
+                UnitOutcome::Resolved {
+                    unit: resolved_unit,
+                    dimensions,
+                } => {
                     let receiver = self
                         .storage
                         .declaration_facts(unit.declaration)
@@ -597,6 +744,13 @@ impl<D> SemanticModel<D> {
                     }) {
                         continue;
                     }
+                    if self.has_documented_standard_unit_compatibility(
+                        *resolved_unit,
+                        dimensions,
+                        expected,
+                    ) {
+                        continue;
+                    }
                     let mut related = Vec::with_capacity(expected.len());
                     for want in expected.iter() {
                         related.push(self.related_declaration(*want, RELATED_EXPECTED_DIMENSION)?);
@@ -615,6 +769,42 @@ impl<D> SemanticModel<D> {
             }
         }
         Ok(())
+    }
+
+    /// Recognize the pinned library's documented uses that its nominal types do not express.
+    /// The resolved unit and its nominal type are preserved in the semantic model.
+    fn has_documented_standard_unit_compatibility(
+        &self,
+        unit: DeclarationId,
+        actual: &[DeclarationId],
+        expected: &[DeclarationId],
+    ) -> bool {
+        let ([actual], [expected]) = (actual, expected) else {
+            return false;
+        };
+        let is_standard = |id, package, member| {
+            self.storage.declaration(id).is_some_and(|declaration| {
+                self.storage
+                    .document(declaration.document)
+                    .is_some_and(|document| {
+                        document.role == source_identity::SourceRole::StandardLibrary
+                    })
+                    && declaration
+                        .name
+                        .resolved()
+                        .and_then(|name| self.storage.symbol(name))
+                        == Some(member)
+                    && owner_path_matches(&self.storage, declaration.owner, &[package])
+            })
+        };
+        // Standard volt typing (issue #519).
+        (is_standard(unit, "SI", "volt")
+            && is_standard(*actual, "ISQElectromagnetism", "ElectricPotentialUnit")
+            && is_standard(*expected, "ISQElectromagnetism", "ElectricPotentialDifferenceUnit"))
+            // ISQThermodynamics documents °C for the difference from the ice point.
+            || (is_standard(unit, "SI", "degree celsius (temperature difference)")
+                && is_standard(*actual, "ISQ", "TemperatureDifferenceUnit")
+                && is_standard(*expected, "ISQThermodynamics", "CelsiusTemperatureUnit"))
     }
 
     /// Reports constraint bodies and view filters that evaluate to something other than a Boolean.
@@ -715,33 +905,28 @@ impl<D> SemanticModel<D> {
     pub(crate) fn collect_instantiation_argument_redefinitions(
         &self,
         document: DocumentIdx,
+        declared: &[DeclarationId],
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
         use crate::lower::facts::InstantiationForm;
-        let mut parameters = std::collections::BTreeMap::new();
-        for (index, reference) in self.storage.references.iter().enumerate() {
-            if reference.kind == ReferenceKind::Redefinition
-                && crate::resolve::root_narrowing(reference).is_some()
-            {
-                let id = AuthoredReferenceId::from_index(index)
-                    .map_err(|_| ResolutionError::Capacity)?;
-                parameters.insert(reference.source, id);
-            }
-        }
+        let parameters = buckets.named_arg_parameters;
         let mut bound: std::collections::BTreeSet<(DeclarationId, DeclarationId)> =
             std::collections::BTreeSet::new();
-        for (index, declaration) in self.storage.declarations.iter().enumerate() {
-            if declaration.document != document {
-                continue;
-            }
-            let Some(argument) = self.storage.declaration_facts[index].instantiation_argument
+        for &id in declared {
+            let declaration = self
+                .storage
+                .declaration(id)
+                .ok_or(ResolutionError::InvalidStorage)?;
+            let Some(argument) = self.storage.declaration_facts[id.index()]
+                .rare()
+                .instantiation_argument
             else {
                 continue;
             };
             if !argument.named {
                 continue;
             }
-            let id = DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
             let (Some(container), Some(reference)) = (declaration.owner, parameters.get(&id))
             else {
                 return Err(ResolutionError::InvalidStorage);
@@ -802,17 +987,11 @@ impl<D> SemanticModel<D> {
     pub(crate) fn collect_feature_reference_referents(
         &self,
         document: DocumentIdx,
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
-        for (index, reference) in self.storage.references.iter().enumerate() {
-            if reference.kind != ReferenceKind::ExpressionOperand
-                || reference.flags.operand_role != Some(ExpressionOperandRole::FeatureReference)
-                || reference.target.document != document
-            {
-                continue;
-            }
-            let id =
-                AuthoredReferenceId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
+        let _ = document;
+        for &(id, reference) in buckets.feature_ref_operands {
             let Some(ResolutionStatus::Resolved(target)) = self.resolution.outcome(id) else {
                 continue;
             };
@@ -1297,13 +1476,20 @@ impl<D> SemanticModel<D> {
 
 /// The more severe of two optional findings: an error outranks a warning.
 fn more_severe(
-    left: Option<DiagnosticSeverity>,
-    right: Option<DiagnosticSeverity>,
-) -> Option<DiagnosticSeverity> {
-    match (left, right) {
-        (Some(DiagnosticSeverity::Error), _) | (_, Some(DiagnosticSeverity::Error)) => {
-            Some(DiagnosticSeverity::Error)
-        }
-        (left, right) => left.or(right),
+    left: Option<ValueTypeConflict>,
+    right: Option<ValueTypeConflict>,
+) -> Option<ValueTypeConflict> {
+    if left
+        .as_ref()
+        .is_some_and(|finding| finding.severity == DiagnosticSeverity::Error)
+    {
+        left
+    } else if right
+        .as_ref()
+        .is_some_and(|finding| finding.severity == DiagnosticSeverity::Error)
+    {
+        right
+    } else {
+        left.or(right)
     }
 }

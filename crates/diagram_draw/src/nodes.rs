@@ -1,17 +1,152 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use crate::edge_kind::{CASE_ACTOR, CASE_SUBJECT};
+use serde_json::Value;
 
 use crate::ibd_node::render_ibd_node;
 use crate::node_notation::{notation_role_from_attributes, resolve_node_chrome, ChromeOptions};
 use crate::svg::{format_number as n, Element};
 use crate::sysml_node::{
-    collect_compartments, node_chrome_state_from_attributes, render_node, RenderNodeOptions,
+    collect_compartments, node_chrome_state_from_attributes, render_node, wrap_element_name,
+    Compartments, RenderNodeOptions,
 };
 use crate::theme::{stroke_color_for_node, Theme};
 use crate::types::{
-    attr_bool, InterconnectionLayoutDto, InterconnectionLayoutNodeDto, LaidOutNode,
-    IBD_NODE_HEIGHT, IBD_NODE_WIDTH,
+    attr_bool, InterconnectionLayoutNodeDto, LaidOutNode, Point, IBD_NODE_HEIGHT, IBD_NODE_WIDTH,
 };
 
+const ACTOR_HEAD_TOP: f64 = 5.0;
+const ACTOR_ARM_Y: f64 = 21.0;
+const ACTOR_ARM_HALF_SPAN: f64 = 9.0;
+
+pub(crate) fn is_case_actor(attributes: &BTreeMap<String, Value>) -> bool {
+    attributes.get("caseParameter").and_then(Value::as_str) == Some(CASE_ACTOR)
+}
+
+/// Continue from the layout bounds to the actor figure while avoiding its label.
+pub(crate) fn actor_attachment(node: &LaidOutNode, contact: Point) -> Vec<Point> {
+    let center = node.x + node.width / 2.0;
+    let arm_y = node.y + ACTOR_ARM_Y;
+    let side_delta = contact.x - center;
+    if side_delta.abs() >= node.width / 2.0 - 1.0 {
+        return vec![
+            Point {
+                x: center + ACTOR_ARM_HALF_SPAN.copysign(side_delta),
+                y: arm_y,
+            },
+            Point {
+                x: contact.x,
+                y: arm_y,
+            },
+        ];
+    }
+    if contact.y < node.y + node.height / 2.0 {
+        return vec![
+            Point {
+                x: center,
+                y: node.y + ACTOR_HEAD_TOP,
+            },
+            Point {
+                x: center,
+                y: contact.y,
+            },
+        ];
+    }
+    let margin = node.x + node.width - 3.0;
+    vec![
+        Point {
+            x: center + ACTOR_ARM_HALF_SPAN,
+            y: arm_y,
+        },
+        Point {
+            x: margin,
+            y: arm_y,
+        },
+        Point {
+            x: margin,
+            y: contact.y,
+        },
+    ]
+}
+
+/// A straight line from an actor's arm to the side of `case` facing it, where the case spans the
+/// arm's height beside the actor: how a use case diagram links an actor.
+pub(crate) fn actor_straight_link(actor: &LaidOutNode, case: &LaidOutNode) -> Option<Vec<Point>> {
+    let arm_y = actor.y + ACTOR_ARM_Y;
+    if arm_y < case.y || arm_y > case.y + case.height {
+        return None;
+    }
+    let center = actor.x + actor.width / 2.0;
+    let (arm_x, side_x) = if case.x >= actor.x + actor.width {
+        (center + ACTOR_ARM_HALF_SPAN, case.x)
+    } else if case.x + case.width <= actor.x {
+        (center - ACTOR_ARM_HALF_SPAN, case.x + case.width)
+    } else {
+        return None;
+    };
+    Some(vec![
+        Point { x: arm_x, y: arm_y },
+        Point {
+            x: side_x,
+            y: arm_y,
+        },
+    ])
+}
+
+fn is_case_subject(attributes: &BTreeMap<String, Value>) -> bool {
+    attributes.get("caseParameter").and_then(Value::as_str) == Some(CASE_SUBJECT)
+}
+
+pub(crate) fn general_compartments(
+    mut compartments: Compartments,
+    attributes: &BTreeMap<String, Value>,
+) -> Compartments {
+    if is_case_subject(attributes) {
+        compartments.stereotype = "subject".to_owned();
+    }
+    compartments
+}
+
+fn draw_case_actor(compartments: &Compartments, width: f64, theme: &Theme) -> Element {
+    let x = width / 2.0;
+    let stroke = stroke_color_for_node(theme);
+    let mut actor = Element::new("g")
+        .attr("class", "case-actor-symbol")
+        .child(
+            Element::new("circle")
+                .attr_f("cx", x)
+                .attr_f("cy", ACTOR_HEAD_TOP * 2.0)
+                .attr("r", "5")
+                .style("fill", "none")
+                .style("stroke", stroke),
+        )
+        .child(
+            Element::new("path")
+                .attr("transform", format!("translate({x},0)"))
+                .attr("d", format!(
+                    "M0,15V32 M-{ACTOR_ARM_HALF_SPAN},{ACTOR_ARM_Y}H{ACTOR_ARM_HALF_SPAN} M-8,43L0,32L8,43"
+                ))
+                .style("fill", "none")
+                .style("stroke", stroke),
+        );
+    let name = match compartments.typing_line() {
+        Some(typing) => format!("{} {typing}", compartments.name),
+        None => compartments.name.clone(),
+    };
+    let limit = ((width - 12.0) / 6.0).max(8.0) as usize;
+    for (index, line) in wrap_element_name(&name, limit, 2).into_iter().enumerate() {
+        actor = actor.child(
+            Element::new("text")
+                .attr_f("x", x)
+                .attr_f("y", 59.0 + index as f64 * 13.0)
+                .attr("text-anchor", "middle")
+                .attr("font-size", "11")
+                .style("fill", theme.text_primary)
+                .text(line),
+        );
+    }
+    actor
+}
 /// Port of the non-interconnection branch of `drawNodes` in `render/drawing.ts`. The
 /// interconnection/IBD branch (`renderIbdNode`) is out of scope for this spike.
 pub fn draw_nodes(nodes: &[LaidOutNode], theme: &Theme) -> Element {
@@ -42,6 +177,7 @@ pub fn draw_nodes(nodes: &[LaidOutNode], theme: &Theme) -> Element {
             ChromeOptions {
                 is_container: Some(is_layout_container),
                 is_package_container,
+                is_package: false,
             },
         );
         let outer_class = format!("general-node viz-node {}", outer_chrome.structure_class);
@@ -50,9 +186,18 @@ pub fn draw_nodes(nodes: &[LaidOutNode], theme: &Theme) -> Element {
             .compartments
             .clone()
             .unwrap_or_else(|| collect_compartments(&node.label, &node.kind, &node.attributes));
+        let compartments = general_compartments(compartments, &node.attributes);
+        let role = if is_case_subject(&node.attributes) {
+            crate::node_notation::NotationRole::Definition
+        } else {
+            notation_role_from_attributes(&node.attributes)
+        };
         let chrome = resolve_node_chrome(
-            notation_role_from_attributes(&node.attributes),
-            ChromeOptions::default(),
+            role,
+            ChromeOptions {
+                is_package: crate::node_notation::is_package_metaclass(&node.kind),
+                ..ChromeOptions::default()
+            },
         );
         let state = node_chrome_state_from_attributes(&node.attributes);
         let width = if node.width > 0.0 { node.width } else { 200.0 };
@@ -74,6 +219,10 @@ pub fn draw_nodes(nodes: &[LaidOutNode], theme: &Theme) -> Element {
             .attributes
             .get("generalContainerHeaderHeight")
             .and_then(|value| value.as_f64());
+        if is_case_actor(&node.attributes) {
+            layer = layer.child(outer.child(draw_case_actor(&compartments, width, theme)));
+            continue;
+        }
         outer = outer.child(render_node(
             &compartments,
             RenderNodeOptions {
@@ -83,6 +232,7 @@ pub fn draw_nodes(nodes: &[LaidOutNode], theme: &Theme) -> Element {
                 height: header_height.unwrap_or(height),
                 node_class: String::new(),
                 data_element_name: &node.label,
+                heading: is_case_subject(&node.attributes).then_some("«subject»"),
                 stroke_color: stroke_color_for_node(theme),
                 selected: false,
                 chrome,
@@ -104,7 +254,9 @@ pub fn draw_general_containers(nodes: &[LaidOutNode], theme: &Theme) -> Element 
             continue;
         }
         let role = notation_role_from_attributes(&node.attributes);
-        let definition = role == crate::node_notation::NotationRole::Definition;
+        // A definition and a package (SysML 8.2.3.5) have square corners.
+        let definition = role == crate::node_notation::NotationRole::Definition
+            || crate::node_notation::is_package_metaclass(&node.kind);
         let mut body = Element::new("rect")
             .attr("x", n(node.x))
             .attr("y", n(node.y))
@@ -164,12 +316,11 @@ fn order_ibd_nodes_for_paint(nodes: &[LaidOutNode]) -> Vec<&LaidOutNode> {
 pub fn draw_ibd_nodes(
     nodes: &[LaidOutNode],
     theme: &Theme,
-    layout: Option<&InterconnectionLayoutDto>,
+    port_index: &[InterconnectionLayoutNodeDto],
 ) -> (Element, Option<Element>) {
     let ordered = order_ibd_nodes_for_paint(nodes);
-    let layout_nodes_by_id: HashMap<&str, &InterconnectionLayoutNodeDto> = layout
-        .map(|l| l.nodes.iter().map(|n| (n.id.as_str(), n)).collect())
-        .unwrap_or_default();
+    let layout_nodes_by_id: HashMap<&str, &InterconnectionLayoutNodeDto> =
+        port_index.iter().map(|n| (n.id.as_str(), n)).collect();
 
     let mut viz_nodes = Element::new("g").attr("class", "viz-nodes");
     let mut overlay_layer = Element::new("g")
@@ -185,6 +336,7 @@ pub fn draw_ibd_nodes(
             ChromeOptions {
                 is_container: Some(is_layout_container),
                 is_package_container,
+                is_package: false,
             },
         );
         let base_class = format!("ibd-part viz-node {}", outer_chrome.structure_class);
@@ -302,6 +454,7 @@ mod tests {
             width: 200.0,
             height: 100.0,
             compartments: Some(precomputed),
+            parent: None,
         };
 
         let svg = draw_nodes(std::slice::from_ref(&node), &LIGHT).to_string();

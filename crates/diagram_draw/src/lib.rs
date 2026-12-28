@@ -8,19 +8,19 @@
 pub mod action_flow;
 pub mod behavior_common;
 mod catalog;
-mod containers;
 pub mod disclosure;
 pub mod draw_input;
+pub mod edge_kind;
 mod edges;
 mod graph_normalization;
 mod hit_target;
-mod ibd_containers;
 mod ibd_edges;
 mod ibd_node;
 mod ibd_ports;
 mod ibd_route;
 mod json_util;
 mod layout;
+pub mod manual_layout;
 mod markers;
 pub mod nesting;
 mod node_notation;
@@ -42,10 +42,10 @@ pub mod xml;
 
 use std::collections::HashMap;
 
-use behavior_common::{BehaviorLayoutResult, PreparedView};
+use behavior_common::PreparedView;
 use svg::{format_number as n, Element};
 use theme::Theme;
-use types::{GeneralViewGraph, InterconnectionViewGraph, LaidOutNode};
+use types::{LaidOutNode, LaidOutScene};
 
 const DEFAULT_NODE_WIDTH: f64 = 200.0;
 const DEFAULT_NODE_HEIGHT: f64 = 70.0;
@@ -179,11 +179,11 @@ fn render_svg_document(
         .to_string()
 }
 
-/// Port of General View's branch of `renderVisualization`: package containers, edges, nodes (that
-/// draw order -- containers under edges under nodes -- matches the `redrawGeneral` call sequence
-/// in `renderer.ts`).
+/// Port of General View's branch of `renderVisualization`: containers, edges, nodes (that draw
+/// order -- containers under edges under nodes -- matches the `redrawGeneral` call sequence in
+/// `renderer.ts`).
 pub fn render_general_view_svg(
-    graph: &GeneralViewGraph,
+    graph: &LaidOutScene,
     theme: &Theme,
     width: f64,
     height: f64,
@@ -195,11 +195,6 @@ pub fn render_general_view_svg(
         .collect();
 
     let mut root = Element::new("g").attr("class", "viz-root");
-    if let Some(containers_layer) =
-        containers::draw_general_package_containers(&graph.meta, &graph.nodes, theme)
-    {
-        root = root.child(containers_layer);
-    }
     if graph
         .nodes
         .iter()
@@ -315,6 +310,52 @@ pub fn render_grid_view_svg(
     render_svg_document(theme, width, height, &prepared.title, bounds, None, root)
 }
 
+pub fn render_textual_notation_svg(
+    prepared: &PreparedView,
+    theme: &Theme,
+    width: f64,
+    height: f64,
+) -> String {
+    let source = prepared
+        .meta
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let mut text = svg::Element::new("text")
+        .attr("class", "textual-notation-source")
+        .attr("xml:space", "preserve")
+        .style("white-space", "pre")
+        .style("font-family", "monospace")
+        .style("font-size", "14px")
+        .style("fill", theme.text_primary);
+    let mut line_count = 0;
+    let mut longest_line = 0;
+    for (index, line) in source.lines().enumerate() {
+        line_count += 1;
+        longest_line = longest_line.max(line.chars().count());
+        text = text.child(
+            svg::Element::new("tspan")
+                .attr_f("x", 28.0)
+                .attr_f("y", 32.0 + index as f64 * 20.0)
+                .text(line),
+        );
+    }
+    render_svg_document(
+        theme,
+        width,
+        height,
+        &prepared.title,
+        (
+            0.0,
+            0.0,
+            (longest_line as f64 * 9.0 + 56.0).max(240.0),
+            line_count as f64 * 20.0 + 56.0,
+        ),
+        None,
+        svg::Element::new("g").attr("class", "viz-root").child(text),
+    )
+}
+
 /// Port of `renderGeometryView` in `views/standard-views-render.ts`.
 pub fn render_geometry_view_svg(
     prepared: &PreparedView,
@@ -335,12 +376,13 @@ pub fn render_geometry_view_svg(
 
 /// Port of `renderStateTransitionView`'s call site in `renderer.ts`.
 pub fn render_state_transition_view_svg(
-    prepared: &PreparedView,
-    layout: &BehaviorLayoutResult,
+    scene: &LaidOutScene,
     theme: &Theme,
     width: f64,
     height: f64,
 ) -> String {
+    let (prepared, layout) = behavior_common::behavior_parts(scene);
+    let (prepared, layout) = (&prepared, &layout);
     let (root, (min_x, min_y, max_x, max_y)) =
         state_transition::render_state_transition_view(prepared, layout, theme, width, height);
     let bounds = (
@@ -362,12 +404,13 @@ pub fn render_state_transition_view_svg(
 
 /// Port of `renderActionFlowView`'s call site in `renderer.ts`.
 pub fn render_action_flow_view_svg(
-    prepared: &PreparedView,
-    layout: &BehaviorLayoutResult,
+    scene: &LaidOutScene,
     theme: &Theme,
     width: f64,
     height: f64,
 ) -> String {
+    let (prepared, layout) = behavior_common::behavior_parts(scene);
+    let (prepared, layout) = (&prepared, &layout);
     let (root, (min_x, min_y, max_x, max_y)) =
         action_flow::render_action_flow_view(prepared, layout, theme, width, height);
     let bounds = (
@@ -404,7 +447,7 @@ pub fn render_action_flow_view_svg(
 /// Draw the interconnection content inside the same root-view frame as other standard views.
 /// Ports, labels, containers and routed edges contribute to the enclosing frame bounds.
 pub fn render_interconnection_view_svg(
-    graph: &InterconnectionViewGraph,
+    graph: &LaidOutScene,
     theme: &Theme,
     width: f64,
     height: f64,
@@ -415,46 +458,13 @@ pub fn render_interconnection_view_svg(
         .map(|node| (node.id.as_str(), node))
         .collect();
     let bounds = content_bounds(&graph.nodes);
-    let layout_containers = graph
-        .interconnection_layout
-        .as_ref()
-        .map(|l| l.containers.as_slice())
-        .unwrap_or(&[]);
-    let layout_edges = graph
-        .interconnection_layout
-        .as_ref()
-        .map(|l| l.edges.as_slice())
-        .unwrap_or(&[]);
-    let layout_edges_by_id = layout_edges
-        .iter()
-        .map(|edge| (edge.id.as_str(), edge))
-        .collect();
+    let port_index = types::interconnection_port_index(graph);
 
     let mut root = Element::new("g").attr("class", "viz-root");
-    if let Some(containers_layer) = ibd_containers::draw_interconnection_containers(
-        &graph.meta,
-        &graph.nodes,
-        theme,
-        layout_containers,
-    ) {
-        root = root.child(containers_layer);
-    }
-
-    let (viz_nodes, overlay) =
-        nodes::draw_ibd_nodes(&graph.nodes, theme, graph.interconnection_layout.as_ref());
+    let (viz_nodes, overlay) = nodes::draw_ibd_nodes(&graph.nodes, theme, &port_index);
     root = root.child(viz_nodes);
 
-    for edge_layer in ibd_edges::draw_ibd_edges(
-        &graph.edges,
-        &nodes_by_id,
-        layout_edges,
-        graph
-            .interconnection_layout
-            .as_ref()
-            .map(|layout| layout.nodes.as_slice())
-            .unwrap_or(&[]),
-        theme,
-    ) {
+    for edge_layer in ibd_edges::draw_ibd_edges(&graph.edges, &nodes_by_id, &port_index, theme) {
         root = root.child(edge_layer);
     }
 
@@ -472,11 +482,7 @@ pub fn render_interconnection_view_svg(
             extent.3.max(bottom),
         );
     };
-    for node in graph
-        .interconnection_layout
-        .iter()
-        .flat_map(|layout| &layout.nodes)
-    {
+    for node in &port_index {
         for anchor in node.port_anchors.values() {
             let (x, y) = (node.x + anchor.x, node.y + anchor.y);
             include(x - 6.0, y - 6.0, x + 6.0, y + 6.0);
@@ -491,7 +497,7 @@ pub fn render_interconnection_view_svg(
         graph
             .edges
             .iter()
-            .flat_map(|edge| ibd_edges::route_points_for_edge(edge, &layout_edges_by_id)),
+            .flat_map(ibd_edges::route_points_for_edge),
     );
     // The connector colours' legend sits below the content, inside the view frame.
     if let Some((legend, legend_bottom)) = port_legend::draw_port_family_legend(

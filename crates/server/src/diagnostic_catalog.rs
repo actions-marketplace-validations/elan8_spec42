@@ -297,8 +297,8 @@ const CATALOG: &[DiagnosticCatalogEntry] = &[
     DiagnosticCatalogEntry {
         code: "flow_payload_type_not_occurrence",
         severity: "error",
-        meaning: "A flow payload is typed by a value type rather than an occurrence type.",
-        typical_fix: "Use a part, item, or occurrence definition for the payload type.",
+        meaning: "Retired; SysML 7.16.1 allows flow payloads to carry attribute values or occurrences.",
+        typical_fix: "No change required.",
         editor_quick_fixes: None,
     },
     DiagnosticCatalogEntry {
@@ -708,6 +708,13 @@ const CATALOG: &[DiagnosticCatalogEntry] = &[
         editor_quick_fixes: None,
     },
     DiagnosticCatalogEntry {
+        code: "incompatible_quantity_dimensions",
+        severity: "warning",
+        meaning: "An additive or comparison operator combines quantities of different dimensions.",
+        typical_fix: "Check the quantity types and operators on both sides of the expression.",
+        editor_quick_fixes: None,
+    },
+    DiagnosticCatalogEntry {
         code: "non_boolean_expression",
         severity: "warning",
         meaning: "A constraint, assert, guard, or filter expression must evaluate to Boolean.",
@@ -857,8 +864,8 @@ const CATALOG: &[DiagnosticCatalogEntry] = &[
     DiagnosticCatalogEntry {
         code: "missing_initial_state",
         severity: "information",
-        meaning: "Modeling guidance: a state definition has state usages but no initial transition (including guarded entry successions).",
-        typical_fix: "Add a `then` or `first` transition from entry to designate how execution enters the state machine.",
+        meaning: "Retired modeling guidance; no longer emitted. SysML 7.18.2 does not require an explicit initial transition.",
+        typical_fix: "No change required. Specify an entry succession when the model needs to designate an initial substate.",
         editor_quick_fixes: None,
     },
     DiagnosticCatalogEntry {

@@ -16,6 +16,7 @@
 use crate::evaluate::compute_evaluation;
 use crate::evaluate::EvaluationFact;
 use crate::evaluate::SettledEvaluation;
+use crate::evaluate::UnitBindings;
 use crate::evaluation::EvaluationPolicy;
 use crate::index::bindings::BindingConnectorIndex;
 use crate::index::connector_context::context_featuring_candidates;
@@ -25,6 +26,7 @@ use crate::index::elements::ElementFactIndex;
 use crate::index::expressions::ExpressionIndex;
 use crate::index::expressions::ExpressionInputs;
 use crate::index::expressions::SettledFilter;
+use crate::index::expressions::SettledUnits;
 use crate::index::identity::IdentityIndex;
 use crate::index::qualified::QualifiedNameIndex;
 use crate::index::resolved_expressions::ResolvedExpressionIndex;
@@ -39,6 +41,8 @@ use crate::model::resolver::PublicationMetadata;
 use crate::model::resolver::PublicationPhase;
 use crate::model::resolver::ResolvedSemanticModel;
 use crate::model::resolver::SettledDiagnostics;
+use crate::model::ReferenceKind;
+use crate::pipeline::schedule::BuildSchedule;
 use crate::resolve::effective_types::derive_effective_types;
 use crate::resolve::implied::library_specialization_anchors;
 use crate::resolve::implied::synthesize_constructor_expression_result_specializations;
@@ -55,7 +59,7 @@ use crate::resolve::implied::synthesize_transition_feature_specializations;
 use crate::resolve::implied::synthesize_transition_payload_subsettings;
 use crate::resolve::implied::synthesize_transition_succession_sources;
 use crate::resolve::library_seed::SettledLibrary;
-use crate::resolve::names::EffectiveScopeIndex;
+use crate::resolve::names::EffectiveScopes;
 use crate::resolve::names::MembershipIndex;
 use crate::resolve::names::NameIndex;
 use crate::resolve::resolve_dense;
@@ -86,6 +90,8 @@ pub(crate) struct Resolved {
     exported_imports: NameIndex,
     memberships: MembershipIndex,
     resolution: ResolutionResults,
+    /// See [`ResolvedFacts::prerequisite_types`].
+    prerequisite_types: Option<TypeIndex>,
     completeness: PublicationCompleteness,
 }
 
@@ -98,6 +104,9 @@ pub(crate) struct Evaluated {
     exported_imports: NameIndex,
     memberships: MembershipIndex,
     resolution: ResolutionResults,
+    types: TypeIndex,
+    units: SettledUnits,
+    unit_bindings: UnitBindings,
     evaluation: Box<[EvaluationFact]>,
     filter_conditions: Option<Box<[SettledFilter]>>,
     completeness: PublicationCompleteness,
@@ -125,6 +134,10 @@ pub(crate) struct ResolvedFacts {
     pub(crate) exported_imports: NameIndex,
     pub(crate) memberships: MembershipIndex,
     pub(crate) resolution: ResolutionResults,
+    /// The type index the connector step read, when there was one. `resolution` has since gained
+    /// that step's TypeFeaturing relationships, so the featuring rows are out of date until
+    /// [`TypeIndex::with_settled_featuring`].
+    pub(crate) prerequisite_types: Option<TypeIndex>,
 }
 
 pub(crate) fn resolve_facts(
@@ -135,8 +148,28 @@ pub(crate) fn resolve_facts(
     let admitted_library = library.filter(|library| library.admits(storage));
     let seed = admitted_library.map(|library| library.outcomes.as_ref());
     let library_anchors = library_specialization_anchors(storage);
-    let provisional_library_specializations =
-        crate::resolve::implied::provisional_library_specializations(storage, &library_anchors)?;
+    let provisional_library_specializations = {
+        let mut relationships = crate::resolve::implied::provisional_library_specializations(
+            storage,
+            &library_anchors,
+        )?
+        .into_vec();
+        // `accept payload : T` names a transition parameter that subsets the trigger's typed
+        // payload parameter (`checkTransitionUsagePayloadSpecialization`). The chain is owned by
+        // lowering alone, so name resolution must see it from the first pass: a guard or effect
+        // such as `payload.attribute` resolves its member through the type inherited along it.
+        if storage
+            .declaration_facts
+            .iter()
+            .any(|facts| facts.is_transition_payload_parameter)
+        {
+            relationships
+                .extend(synthesize_transition_payload_subsettings(storage)?.implied_relationships);
+            relationships.sort_by_key(|edge| (edge.kind, edge.source.0, edge.target.0));
+            relationships.dedup();
+        }
+        relationships.into_boxed_slice()
+    };
     let shadowed_library_roots = crate::resolve::library_seed::shadowed_library_roots(storage);
     // Semantic metadata can introduce supertypes whose inherited members are needed by
     // authored references, including further metadata baseType redefinitions. Feed the
@@ -213,7 +246,7 @@ pub(crate) fn resolve_facts(
                     owned_end_features: &storage.owned_end_features,
                     feature_type_dependencies: &feature_type_dependencies,
                     proposed_imports,
-                    inherited_import_scopes: inherited_import_scopes.as_ref(),
+                    inherited_import_scopes: inherited_import_scopes.as_deref(),
                     effective_import_names: effective_import_names.as_deref(),
                 },
             )?;
@@ -270,7 +303,7 @@ pub(crate) fn resolve_facts(
         let resolution = if storage
             .declaration_facts
             .iter()
-            .any(|facts| facts.cross_feature_projection.is_some())
+            .any(|facts| facts.rare().cross_feature_projection.is_some())
         {
             let prerequisite_types = derive_effective_types(storage, &resolution)?;
             let mut implied = resolution.implied_relationships.to_vec();
@@ -699,20 +732,22 @@ pub(crate) fn resolve_facts(
     // end features and specialization closure, so it consumes a prerequisite type index at
     // this final sub-barrier; nothing else depends on a Connector's own featuring type.
     let connector_candidates = context_featuring_candidates(storage)?;
-    let resolution = if connector_candidates.is_empty() {
-        resolution
+    let (resolution, prerequisite_types) = if connector_candidates.is_empty() {
+        (resolution, None)
     } else {
-        let prerequisite_types = TypeIndex::build(storage, &resolution)?;
+        let types = TypeIndex::build(storage, &resolution)?;
         let mut implied = resolution.implied_relationships.to_vec();
-        implied.extend(
-            synthesize_connector_context_featurings(
-                storage,
-                &resolution,
-                &prerequisite_types,
-                &connector_candidates,
-            )?
-            .into_vec(),
-        );
+        let featurings = synthesize_connector_context_featurings(
+            storage,
+            &resolution,
+            &types,
+            &connector_candidates,
+        )?;
+        // What lets `Resolved::evaluate` keep every other fact of this index.
+        debug_assert!(featurings
+            .iter()
+            .all(|relationship| relationship.kind == ReferenceKind::TypeFeaturing));
+        implied.extend(featurings.into_vec());
         implied.sort_by_key(|relationship| {
             (
                 relationship.kind,
@@ -722,7 +757,8 @@ pub(crate) fn resolve_facts(
         });
         implied.dedup();
         let library_anchors = resolution.library_specialization_anchors.clone();
-        resolution.settle(implied.into_boxed_slice(), library_anchors)
+        let resolution = resolution.settle(implied.into_boxed_slice(), library_anchors);
+        (resolution, Some(types))
     };
     Ok(ResolvedFacts {
         direct_names,
@@ -730,6 +766,7 @@ pub(crate) fn resolve_facts(
         exported_imports,
         memberships,
         resolution,
+        prerequisite_types,
     })
 }
 
@@ -753,6 +790,7 @@ impl Lowered {
             exported_imports,
             memberships,
             resolution,
+            prerequisite_types,
         } = resolve_facts(&storage, library, &[])?;
         let mut completeness = PublicationCompleteness::Complete;
         if has_recovery {
@@ -773,6 +811,7 @@ impl Lowered {
             exported_imports,
             memberships,
             resolution,
+            prerequisite_types,
             completeness,
         })
     }
@@ -780,13 +819,29 @@ impl Lowered {
 
 impl Resolved {
     /// Phase 5: the single evaluation writer.
-    pub(crate) fn evaluate(self, policy: EvaluationPolicy) -> Evaluated {
-        let (evaluation, filter_conditions) =
-            match compute_evaluation(&self.storage, &self.sources, &self.resolution, policy) {
-                SettledEvaluation::Settled { facts, filters } => (facts, Some(filters)),
-                SettledEvaluation::Vacuous => (Box::default(), None),
-            };
-        Evaluated {
+    pub(crate) fn evaluate(self, policy: EvaluationPolicy) -> Result<Evaluated, ResolutionError> {
+        // Both facts derive from settled resolution. They feed nothing back into name lookup.
+        let types = match self.prerequisite_types {
+            Some(types) => types.with_settled_featuring(&self.storage, &self.resolution)?,
+            None => TypeIndex::build(&self.storage, &self.resolution)?,
+        };
+        let units = SettledUnits::build(&ExpressionInputs {
+            storage: &self.storage,
+            resolution: &self.resolution,
+            types: &types,
+        })?;
+        let unit_bindings = UnitBindings::new(units.all_units());
+        let (evaluation, filter_conditions) = match compute_evaluation(
+            &self.storage,
+            &self.sources,
+            &self.resolution,
+            policy,
+            &unit_bindings,
+        ) {
+            SettledEvaluation::Settled { facts, filters } => (facts, Some(filters)),
+            SettledEvaluation::Vacuous => (Box::default(), None),
+        };
+        Ok(Evaluated {
             storage: self.storage,
             sources: self.sources,
             direct_names: self.direct_names,
@@ -794,56 +849,92 @@ impl Resolved {
             exported_imports: self.exported_imports,
             memberships: self.memberships,
             resolution: self.resolution,
+            types,
+            units,
+            unit_bindings,
             evaluation,
             filter_conditions,
             completeness: self.completeness,
-        }
+        })
     }
 }
 
 impl Evaluated {
     /// Phase 6: every derived-fact index, assembled at one barrier.
-    pub(crate) fn index(self) -> Result<(Indexed, ParsedSources), ResolutionError> {
+    pub(crate) fn index(
+        self,
+        schedule: BuildSchedule,
+    ) -> Result<(Indexed, ParsedSources), ResolutionError> {
         let has_evaluation = !self.evaluation.is_empty();
-        let identities = IdentityIndex::build(&self.storage)?;
-        let qualified_names = QualifiedNameIndex::build(&self.storage)?;
-        let documents = DocumentIndex::build(&self.storage, &self.sources)?;
-        let reverse_references =
-            ReverseReferenceIndex::build(self.storage.declarations.len(), &self.resolution)?;
-        let effective_scopes = EffectiveScopeIndex::build(
-            self.storage.declarations.len(),
-            &self.direct_names,
-            &self.effective_imports,
-            &self.resolution.inherited_names,
-        )?;
-        let facts = ElementFactIndex::build(&self.storage, &self.resolution, &self.evaluation)?;
-        // A barrier product, not a solver family: every type fact here is derived from settled
-        // outcomes and feeds nothing back into scope, imports or inheritance. The resolver's own
-        // ancestor closure for inherited names stays separate and unchanged -- widening that one
-        // would silently change name resolution.
-        let types = TypeIndex::build(&self.storage, &self.resolution)?;
-        // Result binding connectors relate a Function's or Expression's result, which may be
-        // inherited over the settled type closure.
-        let bindings = BindingConnectorIndex::build(&self.storage, &self.resolution, &types)?;
-        // Expression facts read the type closure and the settled evaluation, so they name those
-        // three inputs rather than borrowing a model that does not exist yet.
-        let expressions = ExpressionIndex::build(
-            &ExpressionInputs {
-                storage: &self.storage,
-                resolution: &self.resolution,
-                types: &types,
+        let types = self.types;
+        // Every builder below reads only settled inputs and owns a disjoint output, so the
+        // independent ones may run concurrently. Errors still surface in this declared order.
+        let ((identities, independent), scoped) = schedule.join(
+            || {
+                schedule.join(
+                    || IdentityIndex::build(&self.storage),
+                    || {
+                        (
+                            QualifiedNameIndex::build(&self.storage),
+                            DocumentIndex::build(&self.storage, &self.sources),
+                            ReverseReferenceIndex::build(
+                                self.storage.declarations.len(),
+                                &self.resolution,
+                            ),
+                            ElementFactIndex::build(
+                                &self.storage,
+                                &self.resolution,
+                                &self.evaluation,
+                            ),
+                            // Result binding connectors relate a Function's or Expression's
+                            // result, which may be inherited over the settled type closure.
+                            BindingConnectorIndex::build(&self.storage, &self.resolution, &types),
+                            // Expression facts read the type closure and the settled evaluation,
+                            // so they name those three inputs rather than borrowing a model that
+                            // does not exist yet.
+                            ExpressionIndex::build(
+                                &ExpressionInputs {
+                                    storage: &self.storage,
+                                    resolution: &self.resolution,
+                                    types: &types,
+                                },
+                                self.units,
+                                self.filter_conditions,
+                            ),
+                        )
+                    },
+                )
             },
-            self.filter_conditions,
-        )?;
-        let resolved_expressions = ResolvedExpressionIndex::build(&ResolvedExpressionInputs {
-            storage: &self.storage,
-            sources: &self.sources,
-            resolution: &self.resolution,
-            types: &types,
-            scopes: &effective_scopes,
-            direct_names: &self.direct_names,
-            effective_imports: &self.effective_imports,
-        })?;
+            || {
+                ResolvedExpressionIndex::build(
+                    &ResolvedExpressionInputs {
+                        storage: &self.storage,
+                        sources: &self.sources,
+                        resolution: &self.resolution,
+                        types: &types,
+                        scopes: EffectiveScopes::new(
+                            &self.direct_names,
+                            &self.effective_imports,
+                            &self.resolution.inherited_names,
+                        ),
+                        direct_names: &self.direct_names,
+                        effective_imports: &self.effective_imports,
+                    },
+                    schedule,
+                )
+            },
+        );
+        let (qualified_names, documents, reverse_references, facts, bindings, expressions) =
+            independent;
+        let identities = identities?;
+        let qualified_names = qualified_names?;
+        let documents = documents?;
+        let reverse_references = reverse_references?;
+        let resolved_expressions = scoped;
+        let facts = facts?;
+        let bindings = bindings?;
+        let expressions = expressions?;
+        let resolved_expressions = resolved_expressions?;
         let mut indexed = Indexed {
             storage: self.storage,
             direct_names: self.direct_names,
@@ -854,14 +945,15 @@ impl Evaluated {
             documents,
             memberships: self.memberships,
             reverse_references,
-            effective_scopes,
             facts,
             bindings,
             types,
             resolution: self.resolution,
             evaluation: self.evaluation,
             expressions,
+            physical_dimensions: Default::default(),
             resolved_expressions,
+            metadata_annotation_index: std::sync::OnceLock::new(),
             diagnostics: NotYetDiagnosed,
             metadata: PublicationMetadata {
                 phase: PublicationPhase::Resolved,
@@ -870,7 +962,13 @@ impl Evaluated {
             },
         };
         crate::index::expression_typing::settle(&mut indexed);
-        crate::evaluate::contextual::settle(&mut indexed, &self.sources)?;
+        crate::evaluate::contextual::settle(
+            &mut indexed,
+            &self.sources,
+            &self.unit_bindings,
+            schedule,
+        )?;
+        indexed.physical_dimensions = crate::index::physical_dimensions::settle(&indexed);
         Ok((indexed, self.sources))
     }
 }
@@ -885,12 +983,13 @@ impl Indexed {
         sources: ParsedSources,
         reported: &[Box<str>],
         standard_library_availability: sysml_contract::StandardLibraryAvailability,
+        schedule: BuildSchedule,
     ) -> Result<Complete, ResolutionError> {
         let crate::diagnose::DerivedDiagnostics {
             diagnostics,
             by_document,
             namespace_checks,
-        } = self.derive_diagnostics(&sources, reported, standard_library_availability)?;
+        } = self.derive_diagnostics(&sources, reported, standard_library_availability, schedule)?;
         // The parse product is consumed here and goes no further: this is the barrier that makes
         // "a sealed publication holds no parse tree" true by construction rather than by review.
         Ok(Complete {
@@ -906,14 +1005,15 @@ impl Indexed {
                 documents: self.documents,
                 memberships: self.memberships,
                 reverse_references: self.reverse_references,
-                effective_scopes: self.effective_scopes,
                 facts: self.facts,
                 bindings: self.bindings,
                 types: self.types,
                 resolution: self.resolution,
                 evaluation: self.evaluation,
                 expressions: self.expressions,
+                physical_dimensions: self.physical_dimensions,
                 resolved_expressions: self.resolved_expressions,
+                metadata_annotation_index: self.metadata_annotation_index,
                 diagnostics: SettledDiagnostics {
                     diagnostics,
                     by_document,
@@ -940,6 +1040,7 @@ pub(crate) struct SemanticPhaseDurations {
 }
 
 /// The whole phase order, with measurements taken at its owning barriers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_model(
     storage: SemanticModelStorage,
     sources: ParsedSources,
@@ -947,6 +1048,7 @@ pub(crate) fn build_model(
     standard_library_availability: sysml_contract::StandardLibraryAvailability,
     library: Option<&SettledLibrary>,
     reported: &[Box<str>],
+    schedule: BuildSchedule,
     controls: super::BuildControls<'_>,
 ) -> Result<(ResolvedSemanticModel, ParsedSources, SemanticPhaseDurations), crate::BuildFailure> {
     let identities: Vec<_> = storage
@@ -963,18 +1065,20 @@ pub(crate) fn build_model(
     let resolve = started.elapsed();
     let started = std::time::Instant::now();
     controls.checkpoint(crate::ConstructionPhase::Evaluation)?;
-    let evaluated = resolved.evaluate(policy);
+    let evaluated = resolved
+        .evaluate(policy)
+        .map_err(|error| failure(crate::ConstructionPhase::Evaluation, error))?;
     let evaluation = started.elapsed();
     let started = std::time::Instant::now();
     controls.checkpoint(crate::ConstructionPhase::Indexing)?;
     let (indexed, sources) = evaluated
-        .index()
+        .index(schedule)
         .map_err(|error| failure(crate::ConstructionPhase::Indexing, error))?;
     let indexing = started.elapsed();
     let started = std::time::Instant::now();
     controls.checkpoint(crate::ConstructionPhase::Diagnostics)?;
     let complete = indexed
-        .diagnose(sources, reported, standard_library_availability)
+        .diagnose(sources, reported, standard_library_availability, schedule)
         .map_err(|error| failure(crate::ConstructionPhase::Diagnostics, error))?;
     let diagnostics = started.elapsed();
     controls.checkpoint(crate::ConstructionPhase::Diagnostics)?;

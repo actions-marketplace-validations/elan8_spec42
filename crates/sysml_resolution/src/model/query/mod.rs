@@ -4,6 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod ends;
 mod import_plan;
+mod model_edit;
+pub use model_edit::{
+    EditPlan, EditRefusal, EditTarget, NewMember, SuggestedView, UsageKind, ViewSuggestion,
+};
 mod redefinition;
 mod repair;
 pub use import_plan::{
@@ -27,10 +31,10 @@ use crate::diagnose::valid_identifier;
 use crate::index::bindings as binding;
 use crate::index::documents::leaf_ranges_containing;
 use crate::index::documents::record_visited_index_entries;
+use crate::index::metadata_annotations::MetadataAnnotationIndex;
 use crate::index::types;
 use crate::lower::facts::Declaration;
 use crate::lower::facts::MetadataAnnotationForm as LoweredMetadataAnnotationForm;
-use crate::lower::facts::MetadataAnnotationRecord;
 use crate::lower::facts::ParameterDirection;
 use crate::metadata_query::MetadataAnnotationForm;
 use crate::metadata_query::MetadataAnnotationValue;
@@ -96,6 +100,12 @@ use crate::resolve::ResolutionIndexes;
 use crate::specialization_query::SpecializationCheckKind;
 use crate::specialization_query::SpecializationCheckOutcome;
 use crate::specialization_query::SpecializationCheckPrerequisite;
+use crate::state_query::PublishedEffect;
+use crate::state_query::PublishedGuard;
+use crate::state_query::PublishedState;
+use crate::state_query::PublishedStateMachine;
+use crate::state_query::PublishedTransition;
+use crate::state_query::PublishedTrigger;
 use crate::traceability::BindingConnector;
 use crate::traceability::BindingConnectorCheckKind;
 use crate::traceability::BindingConnectorValidationOutcome;
@@ -346,6 +356,15 @@ impl<D> SemanticModel<D> {
         Some(&self.storage.document(declaration.document)?.identity)
     }
 
+    /// The role of the document that declares this element.
+    pub(crate) fn declaration_source_role(
+        &self,
+        id: DeclarationId,
+    ) -> Option<source_identity::SourceRole> {
+        let declaration = self.storage.declaration(id)?;
+        Some(self.storage.document(declaration.document)?.role)
+    }
+
     /// The settled range of the declaration's identifier.
     pub(crate) fn declaration_identifier_range(&self, id: DeclarationId) -> Option<TextRange> {
         self.documents.declaration_identifier(id)
@@ -499,6 +518,9 @@ impl<D> SemanticModel<D> {
         for reference_id in leaf_ranges_containing(&positions.references, position) {
             match self.resolution.outcome(reference_id) {
                 Some(ResolutionStatus::Resolved(target)) => {
+                    // A feature chain resolves to its last hop, but the cursor may be on an
+                    // earlier one: `controller` in `controller.sensor` names `controller`.
+                    let target = self.chain_hop_at(reference_id, position).unwrap_or(target);
                     if let Some(target) = self.declaration_target(target) {
                         reference_matches.push(target);
                     }
@@ -542,6 +564,33 @@ impl<D> SemanticModel<D> {
             0 => self.query_outcome(QueryAnswer::Unresolved),
             1 => self.resolved_outcome(declarations.remove(0)),
             _ => self.query_outcome(QueryAnswer::Ambiguous(declarations.into_boxed_slice())),
+        }
+    }
+
+    /// The declaration an earlier hop of a dotted feature chain resolved to, when `position` is on
+    /// that hop rather than the chain's last one.
+    fn chain_hop_at(
+        &self,
+        reference_id: AuthoredReferenceId,
+        position: TextPosition,
+    ) -> Option<DeclarationId> {
+        let hops = self
+            .resolution
+            .member_access_paths
+            .get(&reference_id)
+            .or_else(|| self.resolution.qualifier_paths.get(&reference_id))?;
+        let reference = self.storage.references.get(reference_id.index())?;
+        let (segments, _) = self.storage.paths.get(reference.path)?;
+        let name = self
+            .documents
+            .reference_segment_at(reference_id, position)?;
+        let hop = segments.iter().position(|segment| *segment == name)?;
+        if hop + 1 >= hops.len() {
+            return None;
+        }
+        match hops.get(hop)? {
+            ResolutionStatus::Resolved(target) => Some(*target),
+            _ => None,
         }
     }
 
@@ -608,9 +657,62 @@ impl<D> SemanticModel<D> {
                 role: OccurrenceRole::Reference,
             });
         }
+        // References that pass through the target (`P` in `P::Foo`) are located by the segment
+        // that spells it; with no such segment there is nothing honest to point at.
+        let hops = self.reverse_references.hops(target);
+        record_visited_index_entries(hops.len());
+        for id in hops {
+            let Some(reference) = self.storage.references.get(id.index()) else {
+                return self.query_outcome(QueryAnswer::Incomplete);
+            };
+            let Some(source) = self.storage.declaration(reference.source) else {
+                return self.query_outcome(QueryAnswer::Incomplete);
+            };
+            let Some(range) = target_declaration
+                .name
+                .resolved()
+                .and_then(|name| self.documents.reference_identifier(*id, name))
+            else {
+                continue;
+            };
+            locations.push(SourceLocation {
+                document: match self.document_handle(source.document) {
+                    Some(document) => document,
+                    None => return self.query_outcome(QueryAnswer::Incomplete),
+                },
+                range,
+                role: OccurrenceRole::Reference,
+            });
+        }
         locations.sort_by(|left, right| self.location_order(left, right));
         locations.dedup();
         self.resolved_outcome(locations.into_boxed_slice())
+    }
+
+    /// The identifier ranges of the references to `target` that spell it as `name`, in location
+    /// order. `None` when a reference cannot be located.
+    pub(crate) fn references_spelled(
+        &self,
+        target: DeclarationId,
+        name: crate::model::NameId,
+    ) -> Option<Box<[SourceLocation]>> {
+        let references = self.reverse_references.references(target);
+        record_visited_index_entries(references.len());
+        let mut locations = Vec::new();
+        for id in references {
+            let reference = self.storage.references.get(id.index())?;
+            let source = self.storage.declaration(reference.source)?;
+            if let Some(range) = self.documents.reference_identifier(*id, name) {
+                locations.push(SourceLocation {
+                    document: self.document_handle(source.document)?,
+                    range,
+                    role: OccurrenceRole::Reference,
+                });
+            }
+        }
+        locations.sort_by(|left, right| self.location_order(left, right));
+        locations.dedup();
+        Some(locations.into_boxed_slice())
     }
 
     pub(crate) fn prepare_rename(
@@ -633,33 +735,13 @@ impl<D> SemanticModel<D> {
             QueryAnswer::Incomplete => return RenameOutcome::Incomplete,
             QueryAnswer::Unresolved => return RenameOutcome::Unresolved,
         };
-        if let Some(name) = new_name {
-            if !valid_identifier(name) {
-                return RenameOutcome::InvalidName;
+        let occurrences = match self.rename_occurrences(target, new_name) {
+            Ok(occurrences) => occurrences,
+            Err(model_edit::EditRefusal::InvalidName) => return RenameOutcome::InvalidName,
+            Err(model_edit::EditRefusal::Collision(collisions)) => {
+                return RenameOutcome::Collision(collisions)
             }
-            let Some(id) = self.declaration_of(target.symbol) else {
-                return RenameOutcome::Incomplete;
-            };
-            let Some(declaration) = self.storage.declaration(id) else {
-                return RenameOutcome::Incomplete;
-            };
-            if let Some(symbol) = self.storage.symbols.find(name) {
-                let mut collisions = self
-                    .direct_names
-                    .candidates(declaration.owner, symbol)
-                    .iter()
-                    .filter(|candidate| **candidate != id)
-                    .filter_map(|candidate| self.declaration_target(*candidate))
-                    .collect::<Vec<_>>();
-                collisions.sort_by(|left, right| self.target_order(left, right));
-                if !collisions.is_empty() {
-                    return RenameOutcome::Collision(collisions.into_boxed_slice());
-                }
-            }
-        }
-        let occurrences = match self.references(target.symbol, true).answer {
-            QueryAnswer::Resolved(value) => value,
-            _ => return RenameOutcome::Incomplete,
+            Err(_) => return RenameOutcome::Incomplete,
         };
         let range = occurrences
             .iter()
@@ -819,18 +901,22 @@ impl ResolvedSemanticModel {
             if scopes.len() > 1 {
                 let candidates = scopes
                     .into_iter()
-                    .map(|scope| {
-                        self.visible_member_records(self.effective_scopes.members(Some(scope)))
-                    })
+                    .map(|scope| self.visible_member_records(self.qualified_members(scope)))
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
                 return self.query_outcome(QueryAnswer::Ambiguous(candidates));
             }
-            ids.extend_from_slice(self.effective_scopes.members(Some(scopes[0])));
+            ids.extend(self.qualified_members(scopes[0]));
         } else {
+            let scopes = crate::resolve::names::EffectiveScopes::new(
+                &self.direct_names,
+                &self.effective_imports,
+                &self.resolution.inherited_names,
+            );
             let mut scope = owner;
             loop {
-                ids.extend_from_slice(self.effective_scopes.members(scope));
+                // `visible_member_records` sorts and deduplicates all scopes together.
+                scopes.append_members(scope, &mut ids);
                 let Some(current) = scope else {
                     break;
                 };
@@ -840,8 +926,41 @@ impl ResolvedSemanticModel {
                     .and_then(|declaration| declaration.owner);
             }
         }
-        let members = self.visible_member_records(&ids);
+        let members = self.visible_member_records(ids);
         self.query_outcome(QueryAnswer::Resolved(members))
+    }
+
+    /// The members a qualified name reaches through `scope`, as `visible_members_named` resolves
+    /// each segment: its public owned members, else its public inherited ones, else what its
+    /// public imports bring in, name by name. A private import is not among them, wherever the
+    /// reference is (KerML 8.2.3.5.3).
+    fn qualified_members(&self, scope: DeclarationId) -> Vec<DeclarationId> {
+        let public = |member: &&DeclarationId| self.memberships.is_public(**member);
+        let mut by_name =
+            std::collections::BTreeMap::<crate::model::NameId, Vec<DeclarationId>>::new();
+        for (name, candidates) in self.direct_names.entries_for_owner(Some(scope)) {
+            by_name
+                .entry(name)
+                .or_default()
+                .extend(candidates.iter().filter(public));
+        }
+        for (name, candidates) in self
+            .resolution
+            .inherited_names
+            .entries_for_owner(Some(scope))
+        {
+            let tier = by_name.entry(name).or_default();
+            if tier.is_empty() {
+                tier.extend(candidates.iter().filter(public));
+            }
+        }
+        for (name, candidates) in self.exported_imports.entries_for_owner(Some(scope)) {
+            let tier = by_name.entry(name).or_default();
+            if tier.is_empty() {
+                tier.extend_from_slice(candidates);
+            }
+        }
+        by_name.into_values().flatten().collect()
     }
 
     /// The declarations a completion request can see, ordered and filtered once.
@@ -849,8 +968,7 @@ impl ResolvedSemanticModel {
     /// Nothing is materialised: the result carries handles, and every string a caller reads is a
     /// slice of a blob this publication already holds. The filter keeps exactly the declarations
     /// whose facts are all settled, which is what makes [`VisibleMemberRef`]'s accessors total.
-    pub(crate) fn visible_member_records(&self, ids: &[DeclarationId]) -> VisibleMembers<'_> {
-        let mut ids = ids.to_vec();
+    pub(crate) fn visible_member_records(&self, mut ids: Vec<DeclarationId>) -> VisibleMembers<'_> {
         ids.sort_unstable();
         ids.dedup();
         ids.retain(|id| {
@@ -982,8 +1100,9 @@ impl ResolvedSemanticModel {
     pub(crate) fn write_diagnostics_sexpr(
         &self,
         output: &mut dyn std::fmt::Write,
+        include_messages: bool,
     ) -> std::fmt::Result {
-        writer::write_diagnostics(self, output)
+        writer::write_diagnostics(self, output, include_messages)
     }
 
     pub(crate) fn write_types_sexpr(&self, output: &mut dyn std::fmt::Write) -> std::fmt::Result {
@@ -1004,6 +1123,12 @@ impl ResolvedSemanticModel {
         writer::write_metadata_annotations_only(self, output)
     }
 
+    pub(crate) fn write_binding_paths_sexpr(
+        &self,
+        output: &mut dyn std::fmt::Write,
+    ) -> std::fmt::Result {
+        writer::write_binding_paths_only(self, output)
+    }
     pub(crate) fn write_connections_sexpr(
         &self,
         output: &mut dyn std::fmt::Write,
@@ -1244,19 +1369,6 @@ impl<D> SemanticModel<D> {
         members
     }
 
-    /// Every strict redefinition ancestor, from the canonical specialization closure.
-    fn collect_all_redefined_members(
-        &self,
-        member: DeclarationId,
-        into: &mut std::collections::BTreeSet<DeclarationId>,
-    ) {
-        into.extend(
-            self.types
-                .specialization()
-                .ancestors_in_scope(member, types::ScopeBits::Redefinition),
-        );
-    }
-
     /// The direct Redefinition targets owned by one Feature, preserving the distinction from
     /// its transitive redefinition ancestors used by Type::removeRedefinedFeatures.
     pub(crate) fn collect_redefined_members(
@@ -1307,12 +1419,32 @@ impl<D> SemanticModel<D> {
         excluded: &mut std::collections::BTreeSet<DeclarationId>,
         memo: &mut std::collections::BTreeMap<DeclarationId, Vec<DeclarationId>>,
     ) -> Vec<DeclarationId> {
-        let cyclic = self.types.specialization().is_cyclic(declaration);
-        if !cyclic {
-            if let Some(members) = memo.get(&declaration) {
-                return members.clone();
-            }
+        match self.memoized_inherited_members(memo, declaration) {
+            Some(members) => members.to_vec(),
+            None => self.inherited_feature_members_uncached(declaration, excluded, memo),
         }
+    }
+
+    /// The memoized members of `declaration`. A memo entry is usable only for a non-cyclic
+    /// declaration: a cyclic result depends on the excluded set of the query that computed it.
+    fn memoized_inherited_members<'m>(
+        &self,
+        memo: &'m std::collections::BTreeMap<DeclarationId, Vec<DeclarationId>>,
+        declaration: DeclarationId,
+    ) -> Option<&'m [DeclarationId]> {
+        if self.types.specialization().is_cyclic(declaration) {
+            return None;
+        }
+        memo.get(&declaration).map(Vec::as_slice)
+    }
+
+    fn inherited_feature_members_uncached(
+        &self,
+        declaration: DeclarationId,
+        excluded: &mut std::collections::BTreeSet<DeclarationId>,
+        memo: &mut std::collections::BTreeMap<DeclarationId, Vec<DeclarationId>>,
+    ) -> Vec<DeclarationId> {
+        let cyclic = self.types.specialization().is_cyclic(declaration);
         excluded.insert(declaration);
         let mut candidates = Vec::new();
         for general in self.types.ordered_generals(declaration) {
@@ -1329,32 +1461,43 @@ impl<D> SemanticModel<D> {
                         })
                     }),
             );
-            candidates.extend(self.inherited_feature_members_excluding(*general, excluded, memo));
+            match self.memoized_inherited_members(memo, *general) {
+                Some(members) => candidates.extend_from_slice(members),
+                None => candidates
+                    .extend(self.inherited_feature_members_uncached(*general, excluded, memo)),
+            }
         }
         excluded.remove(&declaration);
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
         candidates.retain(|candidate| seen.insert(*candidate));
         let owned = self.owned_feature_members(declaration);
         let mut owned_targets = std::collections::BTreeSet::new();
         for member in &owned {
             self.collect_redefined_members(*member, &mut owned_targets);
         }
-        let mut redefined = std::collections::BTreeSet::new();
-        for member in &candidates {
-            self.collect_all_redefined_members(*member, &mut redefined);
-        }
+        let mut redefined = candidates
+            .iter()
+            .flat_map(|member| {
+                self.types
+                    .specialization()
+                    .ancestors_in_scope(*member, types::ScopeBits::Redefinition)
+            })
+            .collect::<Vec<_>>();
+        redefined.sort_unstable();
+        redefined.dedup();
         // KerML Type::removeRedefinedFeatures has two conditions: remove a member redefined
         // by another inherited member, and remove one whose redefinition chain contains a
         // directly redefined target of an owned feature. The second condition also handles an
         // explicit redefinition that names a grandparent rather than its nearest redefiner.
         candidates.retain(|candidate| {
-            !redefined.contains(candidate)
-                && !owned_targets.contains(candidate)
-                && !self
-                    .types
-                    .specialization()
-                    .ancestors_in_scope(*candidate, types::ScopeBits::Redefinition)
-                    .any(|ancestor| owned_targets.contains(&ancestor))
+            redefined.binary_search(candidate).is_err()
+                && (owned_targets.is_empty()
+                    || !owned_targets.contains(candidate)
+                        && !self
+                            .types
+                            .specialization()
+                            .ancestors_in_scope(*candidate, types::ScopeBits::Redefinition)
+                            .any(|ancestor| owned_targets.contains(&ancestor)))
         });
         if !cyclic {
             memo.insert(declaration, candidates.clone());
@@ -2020,7 +2163,7 @@ impl<D> SemanticModel<D> {
     }
 
     /// KerML `effectiveName()`.
-    fn effective_name(&self, declaration: DeclarationId) -> Option<&str> {
+    pub(crate) fn effective_name(&self, declaration: DeclarationId) -> Option<&str> {
         match self
             .resolution
             .effective_names
@@ -2035,7 +2178,7 @@ impl<D> SemanticModel<D> {
     }
 
     /// KerML `effectiveShortName()`.
-    fn effective_short_name(&self, declaration: DeclarationId) -> Option<&str> {
+    pub(crate) fn effective_short_name(&self, declaration: DeclarationId) -> Option<&str> {
         match self
             .resolution
             .effective_names
@@ -2236,7 +2379,7 @@ impl<D> SemanticModel<D> {
                         self.storage
                             .declaration_facts(*member)
                             .is_some_and(|facts| {
-                                facts.action_input_parameter_position == Some(position)
+                                facts.rare().action_input_parameter_position == Some(position)
                             })
                     },
                 ))
@@ -2622,10 +2765,11 @@ impl<D> SemanticModel<D> {
                     .get(declaration)
                     .is_some_and(|membership| membership.kind == MembershipKind::Feature) =>
             {
-                match crate::resolve::end_features::cross_feature_of(
+                match crate::resolve::end_features::cross_feature_of_with_outgoing(
                     &self.storage,
                     &self.resolution.member_access_paths,
                     declaration,
+                    self.outgoing_reference_ids(declaration),
                 ) {
                     Ok(crate::resolve::end_features::CrossFeature::Resolved(target)) => {
                         let values = self.symbol_id(target).into_iter().collect::<Vec<_>>();
@@ -3536,7 +3680,7 @@ impl<D> SemanticModel<D> {
                 .storage
                 .declaration_facts
                 .iter()
-                .filter_map(|facts| facts.cross_feature_projection)
+                .filter_map(|facts| facts.rare().cross_feature_projection)
                 .all(|projection| projection.cross_feature == projection.owned_cross_feature)
             {
                 SpecializationCheckOutcome::Satisfied
@@ -3548,7 +3692,7 @@ impl<D> SemanticModel<D> {
         if kind == SpecializationCheckKind::FeatureOwnedCrossFeature {
             let mut outcome = SpecializationCheckOutcome::Satisfied;
             'owners: for (index, facts) in self.storage.declaration_facts.iter().enumerate() {
-                let Some(projection) = facts.cross_feature_projection else {
+                let Some(projection) = facts.rare().cross_feature_projection else {
                     continue;
                 };
                 let Ok(owner) = DeclarationId::from_index(index) else {
@@ -4430,6 +4574,7 @@ impl<D> SemanticModel<D> {
         }
 
         let mut candidates = std::collections::BTreeSet::new();
+        let mut namespaces = std::collections::BTreeSet::new();
         let mut obstacles = std::collections::BTreeSet::new();
         for exposure in self
             .child_declarations(view)
@@ -4480,6 +4625,7 @@ impl<D> SemanticModel<D> {
                     });
                 }
                 Some(ResolutionStatus::Resolved(target)) if reference.flags.wildcard => {
+                    namespaces.extend(self.symbol_id(target));
                     self.collect_exposed_namespace_members(
                         target,
                         reference.flags.recursive,
@@ -4489,6 +4635,7 @@ impl<D> SemanticModel<D> {
                 Some(ResolutionStatus::Resolved(target)) => {
                     candidates.insert(target);
                     if reference.flags.recursive {
+                        namespaces.extend(self.symbol_id(target));
                         self.collect_exposed_namespace_members(target, true, &mut candidates);
                     }
                 }
@@ -4568,6 +4715,10 @@ impl<D> SemanticModel<D> {
         self.resolved_outcome(ViewExposedElements {
             view: symbol,
             elements: elements.into_boxed_slice(),
+            namespaces: namespaces
+                .into_iter()
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             obstacles: obstacles.into_iter().collect::<Vec<_>>().into_boxed_slice(),
         })
     }
@@ -4949,6 +5100,35 @@ impl<D> SemanticModel<D> {
             binding::BindingEndpointFact::Unresolved => BindingEndpoint::Unresolved,
             binding::BindingEndpointFact::Unsupported => BindingEndpoint::Unsupported,
         };
+        let path = |connector, kind| {
+            let references: Vec<_> = self
+                .outgoing_reference_ids(connector)
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.storage
+                        .references
+                        .get(id.index())
+                        .is_some_and(|r| r.kind == kind)
+                })
+                .collect();
+            if references.len() != 1 {
+                return vec![RelationshipTarget::Unsupported].into_boxed_slice();
+            }
+            if let Some(path) = self.resolution.member_access_paths.get(&references[0]) {
+                return path
+                    .iter()
+                    .map(|status| self.relationship_target_from_status(Some(*status)))
+                    .collect();
+            }
+            match self.connector_endpoint(references[0]) {
+                ConnectorEndpoint::Feature(target) => vec![target].into_boxed_slice(),
+                ConnectorEndpoint::FeatureChain { path, .. } => path,
+                ConnectorEndpoint::Unconnected => {
+                    vec![RelationshipTarget::Unresolved].into_boxed_slice()
+                }
+            }
+        };
         let mut values = self
             .bindings
             .facts()
@@ -4965,6 +5145,8 @@ impl<D> SemanticModel<D> {
                     return None;
                 }
                 Some(BindingConnector {
+                    source_path: path(connector, ReferenceKind::BindSource),
+                    target_path: path(connector, ReferenceKind::BindTarget),
                     identity: self.symbol_id(connector)?,
                     source: endpoint(&fact.source),
                     target: endpoint(&fact.target),
@@ -5001,14 +5183,11 @@ impl<D> SemanticModel<D> {
             Err(outcome) => return outcome,
         };
         let mut values = self
-            .storage
-            .metadata_annotations
-            .iter()
+            .metadata_annotation_index()
+            .bound_to(declaration)
+            .filter_map(|position| self.storage.metadata_annotations.get(position))
             .filter_map(|record| {
                 let about_references = self.metadata_annotation_about_references(record.annotation);
-                if !self.metadata_annotation_binds_to(record, &about_references, declaration) {
-                    return None;
-                }
                 let annotation = self.symbol_id(record.annotation)?;
                 let definition_kind = Self::metadata_annotation_definition_kind(record.form);
                 let definition = self
@@ -5122,27 +5301,10 @@ impl<D> SemanticModel<D> {
         }
     }
 
-    /// Whether one lowered annotation record binds to `element`, given its already-collected
-    /// `about` references: to its owner with no `about` clause, or to each resolved `about`
-    /// target when it has one. An `about` clause where nothing resolved still binds to the
-    /// owner, so an annotation is never silently dropped from the published set.
-    pub(crate) fn metadata_annotation_binds_to(
-        &self,
-        record: &MetadataAnnotationRecord,
-        about: &[AuthoredReferenceId],
-        element: DeclarationId,
-    ) -> bool {
-        let mut any_resolved = false;
-        for reference_id in about {
-            if let Some(ResolutionStatus::Resolved(target)) = self.resolution.outcome(*reference_id)
-            {
-                any_resolved = true;
-                if target == element {
-                    return true;
-                }
-            }
-        }
-        !any_resolved && record.annotated_element == element
+    /// The annotations of each element, built by the first query that needs them.
+    pub(crate) fn metadata_annotation_index(&self) -> &MetadataAnnotationIndex {
+        self.metadata_annotation_index
+            .get_or_init(|| MetadataAnnotationIndex::build(self))
     }
 
     /// One authored reference's settled target, as the public [`RelationshipTarget`].
@@ -5359,7 +5521,7 @@ impl<D> SemanticModel<D> {
             schema_version: MODEL_PROJECTION_SCHEMA_VERSION,
             envelope,
             elements: elements.into_boxed_slice(),
-            connectors: self.all_connectors(),
+            connectors: self.projected_connectors(true, |_| true),
             truncation: ProjectionTruncation {
                 elements_total,
                 elements_returned,
@@ -5368,7 +5530,7 @@ impl<D> SemanticModel<D> {
         })
     }
 
-    fn contextual_evaluations_for_projection(
+    pub(crate) fn contextual_evaluations_for_projection(
         &self,
         symbol: SymbolId,
     ) -> Box<[crate::ProjectedContextualEvaluation]> {
@@ -5385,9 +5547,11 @@ impl<D> SemanticModel<D> {
                     element: self.symbol_id(*element)?,
                     authored_element: self.symbol_id(contextual.authored)?,
                     effective_element: self.symbol_id(contextual.effective)?,
+                    resolved_unit: contextual.resolved_unit().and_then(|id| self.symbol_id(id)),
+                    unbound_inputs: self.project_unbound_inputs(contextual)?,
                     outcome: match &contextual.result {
                         ContextualExpressionResult::Resolved(_) => {
-                            ContextualEvaluationOutcome::Resolved(contextual.evaluation.clone())
+                            ContextualEvaluationOutcome::Resolved(contextual.evaluation().clone())
                         }
                         ContextualExpressionResult::Unresolved => {
                             ContextualEvaluationOutcome::Unresolved
@@ -5525,8 +5689,198 @@ impl<D> SemanticModel<D> {
             Err(outcome) => return outcome,
         };
         let connectors =
-            self.projected_connectors(|id| self.is_descendant_or_self(root_declaration, id));
+            self.projected_connectors(false, |id| self.is_descendant_or_self(root_declaration, id));
         self.resolved_outcome(PublishedConnectionGraph { root, connectors })
+    }
+
+    /// The states and transitions one state usage or state definition owns directly.
+    ///
+    /// `Ok(None)` when `symbol` is not a state. Nested states are their own machines.
+    /// This projects facts already settled: it does not reconstruct a trigger, guard or
+    /// effect from child order or from a state-transition view.
+    pub(crate) fn state_machine(
+        &self,
+        symbol: SymbolId,
+    ) -> QueryOutcome<Option<PublishedStateMachine>> {
+        let declaration = match self.single_declaration(symbol) {
+            Ok(declaration) => declaration,
+            Err(outcome) => return outcome,
+        };
+        let Some(record) = self.storage.declaration(declaration) else {
+            return self.query_outcome(QueryAnswer::Unresolved);
+        };
+        if !is_state_machine(record.kind) {
+            return self.resolved_outcome(None);
+        }
+        let mut initial = None;
+        let mut states = Vec::new();
+        let mut transitions = Vec::new();
+        for child in self.child_declarations(declaration).iter().copied() {
+            let Some(child_record) = self.storage.declaration(child) else {
+                continue;
+            };
+            match child_record.kind {
+                DeclarationKind::InitialState if initial.is_none() => {
+                    initial = Some(self.reference_target(child, ReferenceKind::InitialState));
+                }
+                kind if is_state_machine(kind) => {
+                    if let Some(state) = self.project_state(child) {
+                        states.push(state);
+                    }
+                }
+                DeclarationKind::Transition => {
+                    if let Some(transition) = self.project_transition(child) {
+                        transitions.push(transition);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.resolved_outcome(Some(PublishedStateMachine {
+            identity: symbol,
+            name: self.symbol_name(symbol).map(Into::into),
+            initial,
+            states: states.into(),
+            transitions: transitions.into(),
+        }))
+    }
+
+    fn project_state(&self, declaration: DeclarationId) -> Option<PublishedState> {
+        let identity = self.symbol_id(declaration)?;
+        let subaction = |kind| {
+            self.child_declarations(declaration)
+                .iter()
+                .copied()
+                .find(|child| {
+                    self.effective_membership_role(*child)
+                        == Some(crate::MembershipRole::StateSubaction(kind))
+                })
+                .and_then(|child| self.symbol_id(child))
+        };
+        Some(PublishedState {
+            identity,
+            name: self.symbol_name(identity).map(Into::into),
+            entry: subaction(crate::StateSubactionKind::Entry),
+            do_action: subaction(crate::StateSubactionKind::Do),
+            exit: subaction(crate::StateSubactionKind::Exit),
+        })
+    }
+
+    fn project_transition(&self, declaration: DeclarationId) -> Option<PublishedTransition> {
+        let identity = self.symbol_id(declaration)?;
+        let mut source = self.reference_target(declaration, ReferenceKind::TransitionSource);
+        if source == RelationshipTarget::Unresolved {
+            if let Some(implicit) = self
+                .storage
+                .declaration_facts(declaration)
+                .and_then(|facts| facts.rare().implicit_transition_source)
+                .and_then(|source| self.symbol_id(source))
+            {
+                source = RelationshipTarget::Resolved(implicit);
+            }
+        }
+        Some(PublishedTransition {
+            identity,
+            name: self.symbol_name(identity).map(Into::into),
+            source,
+            target: self.reference_target(declaration, ReferenceKind::TransitionTarget),
+            trigger: self.transition_trigger(declaration, identity),
+            guard: self.succession_guard(identity).map(published_guard),
+            effect: self.transition_effect(declaration),
+        })
+    }
+
+    pub(crate) fn reference_target(
+        &self,
+        declaration: DeclarationId,
+        kind: ReferenceKind,
+    ) -> RelationshipTarget {
+        self.relationships_of_kinds(declaration, &[kind])
+            .first()
+            .map(|relationship| relationship.target.clone())
+            .unwrap_or(RelationshipTarget::Unresolved)
+    }
+
+    fn transition_effect(&self, declaration: DeclarationId) -> PublishedEffect {
+        let owned = self
+            .child_declarations(declaration)
+            .iter()
+            .copied()
+            .find(|child| {
+                self.storage
+                    .declaration_facts(*child)
+                    .and_then(|facts| facts.transition_feature_role)
+                    == Some(crate::lower::facts::TransitionFeatureRole::Effect)
+            })
+            .and_then(|child| self.symbol_id(child));
+        if let Some(identity) = owned {
+            return PublishedEffect::Resolved(identity);
+        }
+        // No owned effect, and no authored effect reference, is absence. A reference
+        // that was written and did not settle is not absence.
+        let Some(relationship) = self
+            .relationships_of_kinds(declaration, &[ReferenceKind::TransitionEffect])
+            .first()
+            .cloned()
+        else {
+            return PublishedEffect::Absent;
+        };
+        match relationship.target {
+            RelationshipTarget::Resolved(identity) => PublishedEffect::Resolved(identity),
+            RelationshipTarget::Unresolved => PublishedEffect::Unresolved,
+            RelationshipTarget::Ambiguous(_) => PublishedEffect::Ambiguous,
+            RelationshipTarget::Unsupported => PublishedEffect::Unsupported,
+        }
+    }
+
+    /// The transition's accepting feature.
+    ///
+    /// `accept when` / `at` / `after` and `accept name : Type` are the trigger action's
+    /// settled facts. `accept Name` is a trigger reference on the transition itself; the
+    /// payload parameter of that form is untyped, so it is not a missing type.
+    fn transition_trigger(
+        &self,
+        declaration: DeclarationId,
+        identity: SymbolId,
+    ) -> PublishedTrigger {
+        use crate::diagram_query::DiagramTransitionFeature as Feature;
+        let feature = self.owned_transition_trigger(identity);
+        match &feature {
+            Feature::Absent => return PublishedTrigger::Absent,
+            Feature::Resolved { label, target, .. } => {
+                return PublishedTrigger::Accept {
+                    label: label.clone(),
+                    target: *target,
+                };
+            }
+            Feature::Ambiguous => return PublishedTrigger::Ambiguous,
+            Feature::Unresolved | Feature::Unsupported => {}
+        }
+        let Some(relationship) = self
+            .relationships_of_kinds(declaration, &[ReferenceKind::TransitionTrigger])
+            .first()
+            .cloned()
+        else {
+            return match feature {
+                Feature::Unsupported => PublishedTrigger::Unsupported,
+                _ => PublishedTrigger::Unresolved,
+            };
+        };
+        match relationship.target {
+            RelationshipTarget::Resolved(target) => {
+                let Some(label) = self
+                    .symbol_name(target)
+                    .map(Box::<str>::from)
+                    .or(relationship.authored)
+                else {
+                    return PublishedTrigger::Unresolved;
+                };
+                PublishedTrigger::Accept { label, target }
+            }
+            RelationshipTarget::Unresolved => PublishedTrigger::Unresolved,
+            RelationshipTarget::Ambiguous(_) => PublishedTrigger::Ambiguous,
+            RelationshipTarget::Unsupported => PublishedTrigger::Unsupported,
+        }
     }
 
     /// Every workspace `connect` / `interface` connector in the publication, canonically ordered.
@@ -5534,12 +5888,17 @@ impl<D> SemanticModel<D> {
     /// The whole-workspace form of [`Self::connection_graph`], for the model projection. Not
     /// root-scoped: every connector, each with the same resolved ends `connection_graph` reports.
     pub(crate) fn all_connectors(&self) -> Box<[PublishedConnector]> {
-        self.projected_connectors(|_| true)
+        self.projected_connectors(false, |_| true)
     }
 
     /// Projects every connector declaration that `keep` admits, in canonical order.
+    ///
+    /// `with_bindings` adds the `bind` statements, each with its two ends in authored order. The
+    /// structural queries and the diagram routes leave them out: a binding is not a wire, and a
+    /// view would draw an edge for each one.
     fn projected_connectors(
         &self,
+        with_bindings: bool,
         keep: impl Fn(DeclarationId) -> bool,
     ) -> Box<[PublishedConnector]> {
         let mut connectors = self
@@ -5548,7 +5907,10 @@ impl<D> SemanticModel<D> {
             .iter()
             .enumerate()
             .filter_map(|(index, declaration)| {
-                let kind = connector_kind(declaration.kind)?;
+                let kind = connector_kind(declaration.kind).or_else(|| {
+                    (with_bindings && is_binding_declaration(declaration.kind))
+                        .then_some(ConnectorKind::Binding)
+                })?;
                 let id = DeclarationId::from_index(index).ok()?;
                 keep(id).then_some(())?;
                 self.project_connector(id, declaration, kind)
@@ -5606,84 +5968,46 @@ impl<D> SemanticModel<D> {
 
     /// The ends of one connector, in authored order.
     ///
-    /// Connected ends (a bare `ConnectorEnd` / `MemberAccessOperand` on the connector, or one on
-    /// a named end child) are ordered by their reference's authored position, so a connector that
-    /// mixes bare and named ends keeps authored order. A named end child that carries no such
-    /// reference is a declared-but-unwired participant slot (`connection def` body) and follows,
-    /// in declaration order.
+    /// Wired ends retain their authored order, followed by declared-but-unwired participant
+    /// slots in declaration order.
     fn connector_ends(&self, connector: DeclarationId) -> Box<[PublishedConnectorEnd]> {
-        let mut connected: Vec<(usize, PublishedConnectorEnd)> = Vec::new();
-        for reference_id in self.outgoing_reference_ids(connector) {
-            if self.is_connector_end_reference(*reference_id) {
-                connected.push((
-                    reference_id.index(),
-                    PublishedConnectorEnd {
-                        declaration: None,
-                        multiplicity: MultiplicityFacts::Absent,
-                        endpoint: self.connector_endpoint(*reference_id),
-                    },
-                ));
-            }
-        }
-        let mut unconnected: Vec<PublishedConnectorEnd> = Vec::new();
-        for child in self.child_declarations(connector) {
-            if self
-                .storage
-                .declaration_facts(*child)
-                .and_then(|facts| facts.positional_end)
-                .is_none()
-            {
-                continue;
-            }
-            match self.connector_end_reference(*child) {
-                Some(reference_id) => connected.push((
-                    reference_id.index(),
-                    PublishedConnectorEnd {
-                        declaration: self.symbol_id(*child),
-                        multiplicity: self.multiplicity(*child),
-                        endpoint: self.connector_endpoint(reference_id),
-                    },
-                )),
-                None => unconnected.push(PublishedConnectorEnd {
-                    declaration: self.symbol_id(*child),
-                    multiplicity: self.multiplicity(*child),
-                    endpoint: ConnectorEndpoint::Unconnected,
-                }),
-            }
-        }
-        connected.sort_by_key(|(position, _)| *position);
-        connected
+        use ends::ConnectorEndSource;
+
+        self.connector_end_sources(connector)
             .into_iter()
-            .map(|(_, end)| end)
-            .chain(unconnected)
-            .collect()
-    }
-
-    fn is_connector_end_reference(&self, reference_id: AuthoredReferenceId) -> bool {
-        self.storage
-            .references
-            .get(reference_id.index())
-            .is_some_and(|reference| {
-                matches!(
-                    reference.kind,
-                    ReferenceKind::ConnectorEnd | ReferenceKind::MemberAccessOperand
-                )
+            .map(|source| match source {
+                ConnectorEndSource::Bare(id) => PublishedConnectorEnd {
+                    declaration: None,
+                    multiplicity: MultiplicityFacts::Absent,
+                    endpoint: self.connector_endpoint(id),
+                },
+                ConnectorEndSource::Declared {
+                    declaration,
+                    reference,
+                } => PublishedConnectorEnd {
+                    declaration: self.symbol_id(declaration),
+                    multiplicity: self.multiplicity(declaration),
+                    endpoint: reference
+                        .map(|id| self.connector_endpoint(id))
+                        .unwrap_or(ConnectorEndpoint::Unconnected),
+                },
             })
-    }
-
-    /// The one `ConnectorEnd` / `MemberAccessOperand` reference a named end child carries.
-    fn connector_end_reference(&self, end: DeclarationId) -> Option<AuthoredReferenceId> {
-        self.outgoing_reference_ids(end)
-            .iter()
-            .copied()
-            .find(|reference_id| self.is_connector_end_reference(*reference_id))
+            .collect()
     }
 
     fn connector_endpoint(&self, reference_id: AuthoredReferenceId) -> ConnectorEndpoint {
         let Some(reference) = self.storage.references.get(reference_id.index()) else {
             return ConnectorEndpoint::Feature(RelationshipTarget::Unsupported);
         };
-        let dotted = reference.kind == ReferenceKind::MemberAccessOperand || reference.flags.dotted;
+        // A dotted `bind` end keeps its `BindSource` / `BindTarget` role, so it is a chain by
+        // the per-hop outcomes the resolver published for it rather than by its kind.
+        let dotted = reference.kind == ReferenceKind::MemberAccessOperand
+            || reference.flags.dotted
+            || self
+                .resolution
+                .member_access_paths
+                .get(&reference_id)
+                .is_some_and(|path| path.len() > 1);
         let terminal = self.settled_relationship_target(reference_id);
         if !dotted {
             return ConnectorEndpoint::Feature(terminal);
@@ -6381,6 +6705,28 @@ pub(crate) fn connector_kind(kind: DeclarationKind) -> Option<ConnectorKind> {
             Some(ConnectorKind::Interface)
         }
         _ => None,
+    }
+}
+
+/// A `bind` statement or a KerML `binding` member: two ends asserted to be the same feature.
+fn is_binding_declaration(kind: DeclarationKind) -> bool {
+    matches!(kind, DeclarationKind::Bind | DeclarationKind::KermlBinding)
+}
+
+fn is_state_machine(kind: DeclarationKind) -> bool {
+    matches!(
+        kind,
+        DeclarationKind::StateUsage
+            | DeclarationKind::StateDefinition
+            | DeclarationKind::ExhibitStateUsage
+    )
+}
+
+fn published_guard(guard: crate::diagram_query::DiagramSuccessionGuard) -> PublishedGuard {
+    use crate::diagram_query::DiagramSuccessionGuard as Guard;
+    match guard {
+        Guard::Condition(text) => PublishedGuard::Condition(text),
+        Guard::Else => PublishedGuard::Else,
     }
 }
 

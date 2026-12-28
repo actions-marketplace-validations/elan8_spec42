@@ -78,8 +78,8 @@ use sysml_v2_parser::ast::{
     Import, ImportShape, ImportVisibility, LibraryPackage, Membership,
     MembershipKind as ParserMembershipKind, NamespaceDecl, Node, Package, PackageBody,
     PackageBodyElement, QualifiedIdentification, QualifiedReferenceId, RelationshipBodyElement,
-    RootElement, Span, SubsettingKind, SubsettingRelationship, TextualRepresentation,
-    TypeCheckKind, VariantTypedUsage, VariantUsage, VariantUsageForm,
+    RootElement, SingleTargetSubsetting, Span, SubsettingKind, SubsettingRelationship,
+    TextualRepresentation, TypeCheckKind, VariantTypedUsage, VariantUsage, VariantUsageForm,
     Visibility as ParserVisibility,
 };
 use sysml_v2_parser::{ParseError, ParsedDocument};
@@ -411,7 +411,7 @@ impl SemanticModelBuilder {
         locale: Option<NameId>,
         language: Option<NameId>,
         text: NameId,
-        span: Span,
+        (span, body_span): (Span, Span),
     ) -> Result<(), ConstructionError> {
         if element.index() >= self.declarations.len()
             || text.index() >= self.symbols.len()
@@ -427,6 +427,7 @@ impl SemanticModelBuilder {
             language,
             text,
             span,
+            body_span,
         });
         Ok(())
     }
@@ -657,7 +658,7 @@ impl SemanticModelBuilder {
             locale,
             None,
             text,
-            node.span,
+            (node.span, *node.value.body.span()),
         )
     }
 
@@ -685,7 +686,7 @@ impl SemanticModelBuilder {
             locale,
             None,
             text,
-            node.span,
+            (node.span, *node.value.body.span()),
         )?;
         for target in &node.value.about_targets {
             let span = self.documents[document.index()]
@@ -730,7 +731,7 @@ impl SemanticModelBuilder {
             None,
             language,
             text,
-            node.span,
+            (node.span, *node.value.body.span()),
         )
     }
 
@@ -1210,6 +1211,7 @@ impl SemanticModelBuilder {
         } else {
             Box::default()
         };
+        let operand_spelling = self.intern_operand_spelling(&parsed, kind, span)?;
         let ordinal = self
             .next_reference_ordinals
             .entry((source, kind))
@@ -1222,6 +1224,7 @@ impl SemanticModelBuilder {
             kind,
             target: ParserReferenceId { document, local },
             path,
+            operand_spelling,
             ordinal: authored_ordinal,
             import,
             flags,
@@ -1230,6 +1233,30 @@ impl SemanticModelBuilder {
             span,
         });
         Ok(id)
+    }
+
+    fn intern_operand_spelling(
+        &mut self,
+        parsed: &ParsedDocument,
+        kind: ReferenceKind,
+        span: Span,
+    ) -> Result<Option<NameId>, ConstructionError> {
+        if !matches!(
+            kind,
+            ReferenceKind::ExpressionOperand | ReferenceKind::MemberAccessOperand
+        ) {
+            return Ok(None);
+        }
+        let end = span
+            .offset
+            .checked_add(span.len)
+            .ok_or(ConstructionError::Capacity)?;
+        let spelling = parsed
+            .source
+            .as_str()
+            .get(span.offset..end)
+            .ok_or(ConstructionError::InvalidParserReference)?;
+        self.intern_name(spelling).map(Some)
     }
 
     /// Reserves one authored-reference position for a grammar-owned endpoint that has no name to
@@ -1486,6 +1513,7 @@ impl SemanticModelBuilder {
         segments.clear();
         self.path_scratch = segments;
         let path = path?;
+        let operand_spelling = self.intern_operand_spelling(&parsed, kind, span)?;
         let ordinal = self
             .next_reference_ordinals
             .entry((source, kind))
@@ -1503,6 +1531,7 @@ impl SemanticModelBuilder {
                     .ok_or(ConstructionError::InvalidParserReference)?,
             },
             path,
+            operand_spelling,
             ordinal: authored_ordinal,
             import: None,
             flags: RelationshipFlags::default(),
@@ -1828,12 +1857,15 @@ impl SemanticModelBuilder {
                 span,
                 DeclarationFacts {
                     direction: Some(ParameterDirection::In),
-                    instantiation_argument: Some(crate::lower::facts::InstantiationArgument {
-                        form,
-                        position: u32::try_from(position)
-                            .map_err(|_| ConstructionError::Capacity)?,
-                        named: argument.parameter.is_some(),
-                    }),
+                    rare: Some(Box::new(crate::lower::facts::RareDeclarationFacts {
+                        instantiation_argument: Some(crate::lower::facts::InstantiationArgument {
+                            form,
+                            position: u32::try_from(position)
+                                .map_err(|_| ConstructionError::Capacity)?,
+                            named: argument.parameter.is_some(),
+                        }),
+                        ..Default::default()
+                    })),
                     ..DeclarationFacts::none()
                 },
             )?;
@@ -2208,6 +2240,11 @@ impl SemanticModelBuilder {
             });
             documents.push(document);
         }
+        debug_assert!(
+            self.metadata_annotations
+                .is_sorted_by(|left, right| left.annotation < right.annotation),
+            "metadata annotations are recorded in declaration order"
+        );
         let storage = SemanticModelStorage {
             documents: canonical.into_boxed_slice(),
             declarations: self.declarations.into_boxed_slice(),
@@ -2330,8 +2367,11 @@ impl SemanticModelBuilder {
                     .conforms_to(ElementKind::Type)
             });
             let facts = &mut self.declaration_facts[end.index()];
-            if facts.modifiers.end && owned_by_type && facts.cross_feature_projection.is_none() {
-                facts.cross_feature_projection =
+            if facts.modifiers.end
+                && owned_by_type
+                && facts.rare().cross_feature_projection.is_none()
+            {
+                facts.rare_mut().cross_feature_projection =
                     Some(crate::lower::facts::CrossFeatureProjection {
                         cross_feature,
                         owned_cross_feature: cross_feature,
@@ -2823,7 +2863,12 @@ impl SemanticModelBuilder {
                 self.lower_kerml_invariant_member(document, owner, node)?
             }
             PackageBodyElement::KermlConnector(node) => match owner {
-                Some(owner) => self.lower_kerml_connector_member(document, owner, node)?,
+                Some(owner) => self.lower_kerml_connector_member(
+                    document,
+                    owner,
+                    UnsupportedFamily::PackageMember,
+                    node,
+                )?,
                 // A connector at the root of a document has no type to be featured by, so there
                 // is no owner to source its ends at; the `connect` statement arm above defers the
                 // same shape for the same reason.
@@ -3161,6 +3206,38 @@ impl SemanticModelBuilder {
         Ok(())
     }
 
+    /// Lowers authored reference-subsetting (`::>`/`references`) or cross-subsetting
+    /// (`=>`/`crosses`) clauses. Each clause names one target; a feature can carry several
+    /// clauses, which stay separate relationships so validation can apply the KerML
+    /// at-most-one rule.
+    pub(crate) fn lower_single_target_subsettings(
+        &mut self,
+        document: DocumentIdx,
+        source: DeclarationId,
+        kind: ReferenceKind,
+        relationships: &[Node<SingleTargetSubsetting>],
+    ) -> Result<(), ConstructionError> {
+        for relationship in relationships {
+            let target = relationship.value.target;
+            let span = self.documents[document.index()]
+                .parsed
+                .qualified_reference(target)
+                .ok_or(ConstructionError::InvalidParserReference)?
+                .metadata
+                .span;
+            self.push_reference(PendingReference {
+                source,
+                kind,
+                document,
+                local: target,
+                flags: RelationshipFlags::default(),
+                span,
+                import: None,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Lowers the specialization clauses of a shared `UsageDeclaration` (SysML BNF 300:
     /// `Identification? FeatureSpecializationPart?`): its `:` typing and every `:>`/`:>>`/`::>`/
     /// `crosses`/`intersects` relationship, each through the same helper the keyworded usage
@@ -3186,17 +3263,24 @@ impl SemanticModelBuilder {
         if let Some((relationship, _)) = &usage.subsets {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
-        for relationship in [
-            usage.redefines.as_ref(),
-            usage.references.as_ref(),
-            usage.crosses.as_ref(),
-            usage.intersects.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        for relationship in [usage.redefines.as_ref(), usage.intersects.as_ref()]
+            .into_iter()
+            .flatten()
         {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &usage.references,
+        )?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::Crosses,
+            &usage.crosses,
+        )?;
         Ok(())
     }
 
@@ -3926,6 +4010,58 @@ mod tests {
         assert_eq!(model.declaration(child).unwrap().owner, Some(root));
         assert_eq!(model.symbol(first_name), Some("Vehicle"));
         assert_eq!(model.symbols.spans.len(), 1);
+    }
+
+    /// Every annotation form, nested and across spliced documents, is found by its own
+    /// declaration, and no other declaration is taken for an annotation.
+    #[test]
+    fn metadata_annotations_are_found_by_their_declaration() {
+        let text = "package P {
+            metadata def Tag { attribute note; }
+            #Tag part def Prefixed { #Tag part nested { @Tag; } }
+            part def Annotated { @Tag { note = 1; } @Tag; }
+            metadata named : Tag about Prefixed;
+            #Tag #Tag part twice;
+        }";
+        let parsed = Arc::new(sysml_v2_parser::parse_for_editor(text).document);
+        let mut builder = SemanticModelBuilder::default();
+        for identity in ["first", "second"] {
+            let document = builder
+                .admit_document(
+                    identity,
+                    SourceRole::Workspace,
+                    SourceLanguage::SysML,
+                    ContentDigest::of_bytes(text.as_bytes()),
+                    Arc::clone(&parsed),
+                    Vec::new(),
+                )
+                .unwrap();
+            let lowered =
+                document::lower_document(Arc::clone(&parsed), SourceLanguage::SysML).unwrap();
+            builder.splice(document, &lowered).unwrap();
+        }
+        let (model, _) = builder.freeze();
+
+        for form in [
+            facts::MetadataAnnotationForm::PrefixKeyword,
+            facts::MetadataAnnotationForm::AnnotatingMember,
+            facts::MetadataAnnotationForm::Usage,
+        ] {
+            assert!(model
+                .metadata_annotations
+                .iter()
+                .any(|record| record.form == form));
+        }
+        for index in 0..model.declarations.len() {
+            let id = DeclarationId::from_index(index).unwrap();
+            assert_eq!(
+                model.metadata_annotation(id),
+                model
+                    .metadata_annotations
+                    .iter()
+                    .find(|record| record.annotation == id)
+            );
+        }
     }
 
     #[test]

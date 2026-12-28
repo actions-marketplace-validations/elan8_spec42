@@ -18,7 +18,7 @@ use sysml_query::resolved_slice::{
     BuildMeasurements, PublicationCompleteness, PublicationObstacle, PublishedModel, QueryAnswer,
     SpecializationScope, SymbolId, TextPosition,
 };
-use sysml_query::source::{SourceDocument as QuerySourceDocument, SourceKind};
+use sysml_query::source::{SourceDocument as QuerySourceDocument, SourceKind, SourceLanguage};
 use sysml_query::Services;
 
 const REVIEWED_PRIMARY_TARGET_NS: u64 = 1_000_000_000;
@@ -56,6 +56,9 @@ enum ModelSize {
     Large,
     StandardLibrary,
     ManyFiles,
+    MetadataAnnotations,
+    DeepSpecialization,
+    ContextualExpressions,
 }
 
 impl ModelSize {
@@ -66,6 +69,9 @@ impl ModelSize {
             Self::Large => "large",
             Self::StandardLibrary => "standard-library",
             Self::ManyFiles => "many-files",
+            Self::MetadataAnnotations => "metadata-annotations",
+            Self::DeepSpecialization => "deep-specialization",
+            Self::ContextualExpressions => "contextual-expressions",
         }
     }
 }
@@ -224,6 +230,7 @@ struct BenchmarkDocument {
     path: String,
     text: String,
     source_kind: SourceKind,
+    language: SourceLanguage,
 }
 
 #[derive(Default)]
@@ -732,6 +739,7 @@ fn replacement_documents(
                 path: document.path.clone(),
                 text,
                 source_kind: document.source_kind,
+                language: document.language,
             })
         })
         .collect()
@@ -823,6 +831,7 @@ fn load_workload(repo_root: &Path, manifest: &Path, name: &str) -> Result<Loaded
                         path,
                         text: content,
                         source_kind: SourceKind::Workspace,
+                        language: source.language,
                     });
                 }
             }
@@ -887,6 +896,7 @@ fn append_sources(
             path,
             text: source.text,
             source_kind,
+            language: source.language,
         });
     }
     Ok(())
@@ -907,6 +917,7 @@ fn query_documents(
                     document.text.clone(),
                     document.source_kind,
                 )
+                .map(|admitted| admitted.with_language(document.language))
                 .map_err(|error| format!("{}: construct query document: {error}", document.path))
         })
         .collect()
@@ -958,6 +969,7 @@ fn source_probes(documents: &[BenchmarkDocument]) -> Result<Vec<(usize, TextPosi
 struct SourceDocument {
     name: String,
     text: String,
+    language: SourceLanguage,
 }
 
 fn parse_source_documents(
@@ -973,28 +985,42 @@ fn parse_source_documents(
         let Some((name, rest)) = cursor.split_once('\n') else {
             return Err(format!("{fallback_name}: malformed named SOURCE document"));
         };
-        let Some((text, after)) = fenced_block(rest) else {
+        let Some((fence_lang, text, after)) = fenced_block(rest) else {
             return Err(format!(
                 "{fallback_name}: malformed SOURCE fence for {name}"
             ));
         };
+        let name = name.trim().to_string();
+        let language = source_fence_language(fence_lang, &name)?;
         named.push(SourceDocument {
-            name: name.trim().to_string(),
+            name,
             text,
+            language,
         });
         cursor = after;
     }
     if !named.is_empty() {
         return Ok(named);
     }
-    fenced_block(source)
-        .map(|(text, _)| {
-            vec![SourceDocument {
-                name: fallback_name.to_string(),
-                text,
-            }]
-        })
-        .ok_or_else(|| format!("{fallback_name}: malformed SOURCE fence"))
+    let Some((fence_lang, text, _)) = fenced_block(source) else {
+        return Err(format!("{fallback_name}: malformed SOURCE fence"));
+    };
+    let language = source_fence_language(fence_lang, fallback_name)?;
+    Ok(vec![SourceDocument {
+        name: fallback_name.to_string(),
+        text,
+        language,
+    }])
+}
+
+fn source_fence_language(fence_lang: &str, name: &str) -> Result<SourceLanguage, String> {
+    match fence_lang {
+        "sysml" => Ok(SourceLanguage::SysML),
+        "kerml" => Ok(SourceLanguage::KerML),
+        other => Err(format!(
+            "{name}: SOURCE fence must declare `sysml` or `kerml`, found `{other}`"
+        )),
+    }
 }
 
 fn raw_section<'a>(fixture: &'a str, name: &str) -> Option<&'a str> {
@@ -1005,15 +1031,16 @@ fn raw_section<'a>(fixture: &'a str, name: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-fn fenced_block(input: &str) -> Option<(String, &str)> {
+fn fenced_block(input: &str) -> Option<(&str, String, &str)> {
     let start = input.find("~~~")?;
     let after_open = &input[start + 3..];
-    let (_, body) = after_open.split_once('\n')?;
+    let (info, body) = after_open.split_once('\n')?;
+    let lang = info.trim();
     if let Some(after_close) = body.strip_prefix("~~~") {
-        return Some((String::new(), after_close));
+        return Some((lang, String::new(), after_close));
     }
     let end = body.find("\n~~~")?;
-    Some((body[..end].to_string(), &body[end + 4..]))
+    Some((lang, body[..end].to_string(), &body[end + 4..]))
 }
 
 fn summarize(values: impl Iterator<Item = u64>) -> SampleSummary {
@@ -1065,6 +1092,7 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "single.md");
         assert_eq!(parsed[0].text, "package A {}");
+        assert_eq!(parsed[0].language, SourceLanguage::SysML);
 
         let named = "# SOURCE\n## a.sysml\n~~~sysml\npackage A {}\n~~~\n## b.sysml\n~~~sysml\npackage B {}\n~~~\n# SMG\n~~~sexpr\n(old)\n~~~\n";
         let parsed = parse_source_documents(named, "multi.md").unwrap();
@@ -1075,6 +1103,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a.sysml", "b.sysml"]
         );
+        assert!(parsed
+            .iter()
+            .all(|document| document.language == SourceLanguage::SysML));
     }
 
     #[test]
@@ -1109,5 +1140,85 @@ mod tests {
                 .status,
             "not-assessed-debug-build"
         );
+    }
+
+    #[test]
+    fn synthetic_workloads_match_cli_names_load_2048_docs_and_check_clean() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let failing = summarize([REVIEWED_PRIMARY_TARGET_NS].into_iter());
+        for &variant in ModelSize::value_variants() {
+            let cli_name = variant
+                .to_possible_value()
+                .expect("ModelSize variant has CLI name");
+            assert_eq!(cli_name.get_name(), variant.name());
+            let manifest = repo_root.join(format!(
+                "tests/benchmarks/canonical_resolution/{}.txt",
+                variant.name()
+            ));
+            let loaded = load_workload(&repo_root, &manifest, variant.name()).unwrap();
+            assert!(!loaded.documents.is_empty());
+        }
+
+        let services = Services::default();
+        for variant in [
+            ModelSize::MetadataAnnotations,
+            ModelSize::DeepSpecialization,
+            ModelSize::ContextualExpressions,
+        ] {
+            assert!(assess_reviewed_target(variant, &failing, true).is_none());
+            let manifest = repo_root.join(format!(
+                "tests/benchmarks/canonical_resolution/{}.txt",
+                variant.name()
+            ));
+            let loaded = load_workload(&repo_root, &manifest, variant.name()).unwrap();
+            assert_eq!(loaded.documents.len(), 2048);
+            let distinct_paths: std::collections::BTreeSet<&str> = loaded
+                .documents
+                .iter()
+                .map(|document| document.path.as_str())
+                .collect();
+            assert_eq!(distinct_paths.len(), 2048);
+
+            let single = vec![loaded.documents[0].clone()];
+            let built = build_model(&services, &single).unwrap();
+            assert_eq!(completeness_name(&built.model), "complete");
+            let diagnostics = built.model.diagnostics().published();
+            assert!(
+                diagnostics.is_empty(),
+                "{} fixture emitted diagnostics: {diagnostics:?}",
+                variant.name()
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_kerml_fence_language_for_md_snapshots() {
+        let kerml = "# SOURCE\n~~~kerml\nstandard library package Demo {\n    behavior StatePerf {\n        step entry[1];\n        step do[1];\n        step exit[1];\n    }\n}\n~~~\n";
+        let parsed = parse_source_documents(kerml, "state_performances.md").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].language, SourceLanguage::KerML);
+
+        let mut documents = Vec::new();
+        append_sources(
+            &mut documents,
+            "standard-library",
+            0,
+            0,
+            parsed,
+            SourceKind::StandardLibrary,
+        )
+        .unwrap();
+        let services = Services::default();
+        let built = build_model(&services, &documents).unwrap();
+        assert_eq!(completeness_name(&built.model), "complete");
+    }
+
+    #[test]
+    fn rejects_untagged_or_unknown_source_fence_language() {
+        let untagged = "# SOURCE\n~~~\npackage A {}\n~~~\n";
+        assert!(parse_source_documents(untagged, "untagged.md").is_err());
+
+        let misspelled = "# SOURCE\n~~~kerm\npackage A {}\n~~~\n";
+        assert!(parse_source_documents(misspelled, "misspelled.md").is_err());
     }
 }

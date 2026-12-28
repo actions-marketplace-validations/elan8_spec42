@@ -21,6 +21,27 @@ pub use keywords::{is_reserved_keyword, reserved_keywords, RESERVED_KEYWORDS};
 pub(crate) use parsed::parser_name_language;
 pub use parsed::{ParsedSource, PreparedSyntax, SyntaxAuthority};
 
+/// Stack reservation for every thread that may parse a document.
+///
+/// The parser grows the stack (`stacker::maybe_grow`) when little of it remains at a brace body or
+/// body member, and releases the new segment when that body or member ends. A default 2 MiB worker
+/// thread leaves little headroom before that, so nested members can each map and unmap a segment.
+/// A reservation this size keeps a normal document on its thread's own stack. On Windows and Unix
+/// the reservation is address space only; pages are committed as they are touched.
+pub const PARSER_THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+/// Install the process-wide Rayon pool with [`PARSER_THREAD_STACK_SIZE`] stacks.
+///
+/// Call once at process start, before any parallel work. Thread count and `RAYON_NUM_THREADS`
+/// handling are Rayon's defaults. Fails if the global pool was already initialised, or if its
+/// threads could not start. In the second case Rayon has no global pool and any later parallel work
+/// panics, so a host must not continue.
+pub fn install_parser_worker_pool() -> Result<(), rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .stack_size(PARSER_THREAD_STACK_SIZE)
+        .build_global()
+}
+
 fn top_level_package_names(document: &ParsedDocument) -> Vec<String> {
     document
         .elements
@@ -150,6 +171,36 @@ mod tests {
     }
 
     #[test]
+    fn a_single_expression_is_exactly_one_value_and_nothing_else() {
+        let check = |text: &str| {
+            is_single_expression(
+                &parse(&format!("{EXPRESSION_PROBE_PREFIX}{text};")),
+                text.len(),
+            )
+        };
+        for text in [
+            "42",
+            "true",
+            "2 * span + 1",
+            "1500 [kg]",
+            "\"a; b\"",
+            "(1) + (2)",
+        ] {
+            assert!(check(text), "{text} is one expression");
+        }
+        for text in [
+            "",
+            "23; attribute a",
+            "1; satisfy r by p",
+            "1 { }",
+            "1) ; attribute a = (2",
+            "1 +",
+        ] {
+            assert!(!check(text), "{text} is not one expression");
+        }
+    }
+
+    #[test]
     fn file_imports_publish_the_literal_and_its_exact_range() {
         let parsed = parse("private import 'file:///tmp/model.sysml';\n");
         let imports = parsed.imports();
@@ -169,6 +220,15 @@ use serde::{Deserialize, Serialize};
 impl ParsedSource {
     /// The document outline, as the grammar sees it.
     pub fn outline(&self) -> Vec<SyntaxOutlineNode> {
+        self.outline_nodes().to_vec()
+    }
+
+    /// The outline, borrowed from this revision, which builds it once.
+    fn outline_nodes(&self) -> &[SyntaxOutlineNode] {
+        self.memoised_outline(|parsed| parsed.project_outline().into_boxed_slice())
+    }
+
+    fn project_outline(&self) -> Vec<SyntaxOutlineNode> {
         fn project(
             parsed: &ParsedSource,
             mut node: SyntaxOutlineNode,
@@ -200,6 +260,26 @@ impl ParsedSource {
         self.enclosing_declarations(line).pop()
     }
 
+    /// The outline node of the declaration whose whole extent starts exactly at `start`: how a
+    /// semantic declaration's authored span names its syntax.
+    pub fn declaration_starting_at(&self, start: crate::TextPosition) -> Option<SyntaxOutlineNode> {
+        fn find(
+            nodes: &[SyntaxOutlineNode],
+            start: crate::TextPosition,
+        ) -> Option<&SyntaxOutlineNode> {
+            nodes.iter().find_map(|node| {
+                if (node.range.start_line, node.range.start_character)
+                    == (start.line, start.character)
+                {
+                    Some(node)
+                } else {
+                    find(&node.children, start)
+                }
+            })
+        }
+        find(self.outline_nodes(), start).cloned()
+    }
+
     /// Every declaration whose extent covers `line`, outermost first.
     pub fn enclosing_declarations(&self, line: u32) -> Vec<SyntaxOutlineNode> {
         fn descend(nodes: &[SyntaxOutlineNode], line: u32, out: &mut Vec<SyntaxOutlineNode>) {
@@ -215,7 +295,7 @@ impl ParsedSource {
             }
         }
         let mut out = Vec::new();
-        descend(&self.outline(), line, &mut out);
+        descend(self.outline_nodes(), line, &mut out);
         out
     }
 
@@ -277,6 +357,39 @@ impl ParsedSource {
             return None;
         }
         cursor::unit_literal_at(self.source(), line, character)
+    }
+
+    /// The `<shortName>` written in a declaration header between `start` and the declared name at
+    /// `name`: the whole `<...>` token and the name inside it. `None` when no short name is
+    /// written there.
+    ///
+    /// The grammar keeps the short name's token span, but not on every declaration production
+    /// this crate lowers, so this is the authority's lexical answer over the header it does know.
+    pub fn short_name_before(
+        &self,
+        start: crate::TextPosition,
+        name: crate::TextPosition,
+    ) -> Option<(crate::TextRange, crate::TextRange)> {
+        let positions = self.positions();
+        let (start, end) = (positions.offset(start)?, positions.offset(name)?);
+        let header = self.source().get(start..end)?;
+        let close = header.trim_end().strip_suffix('>')?.len();
+        let open = header[..close].rfind('<')?;
+        let (open, close) = (start + open, start + close);
+        if !cursor::is_code_at(self.source(), open) {
+            return None;
+        }
+        let inner = &self.source()[open + 1..close];
+        let name_start = open + 1 + (inner.len() - inner.trim_start().len());
+        let name_end = open + 1 + inner.trim_end().len();
+        let range = |from, to| {
+            Some(crate::TextRange::new(
+                positions.position(from)?,
+                positions.position(to)?,
+            ))
+        };
+        (name_start < name_end).then_some(())?;
+        Some((range(open, close + 1)?, range(name_start, name_end)?))
     }
 
     /// Every whole-word occurrence of `name` in code, comments and string literals excluded.
@@ -537,10 +650,12 @@ mod closure_targets;
 mod cursor;
 mod imports;
 mod outline;
+mod type_slot;
 
 pub use closure_targets::PackageTargets;
 pub use cursor::{SyntaxToken, SyntaxUnitLiteral};
 pub use sysml_contract::{ImportScope, SyntaxOutlineKind};
+pub use type_slot::{type_slot_before, SyntaxTypeRelation, SyntaxTypeSlot};
 
 /// One `import` as authored: what it names, what it admits, where it is written, and which
 /// package owns it.
@@ -667,6 +782,36 @@ fn has_unwrapped_root_members_in(document: &ParsedDocument) -> bool {
         }
     }
     saw_loose && !saw_wrapper
+}
+
+/// The declaration an expression is parsed inside to check it; see [`is_single_expression`].
+pub const EXPRESSION_PROBE_PREFIX: &str = "attribute probe = ";
+
+/// Whether `probe`, the parse of [`EXPRESSION_PROBE_PREFIX`] followed by `expression_len` bytes of
+/// text and a `;`, holds that text as exactly one value expression: one attribute with no body,
+/// whose value covers the whole text. Text that closes the declaration early, adds a member or a
+/// body, or leaves anything outside the expression is not one expression.
+pub fn is_single_expression(probe: &ParsedSource, expression_len: usize) -> bool {
+    use sysml_v2_parser::ast::{Body, PackageBodyElement};
+    if !probe.is_clean() {
+        return false;
+    }
+    let [element] = probe.inner().root.elements.as_slice() else {
+        return false;
+    };
+    let RootElement::Member(member) = &element.value else {
+        return false;
+    };
+    let PackageBodyElement::AttributeUsage(attribute) = &member.value else {
+        return false;
+    };
+    let Some(value) = &attribute.value.value else {
+        return false;
+    };
+    let span = value.value.expression.span;
+    matches!(attribute.value.body, Body::Semicolon { .. })
+        && span.offset == EXPRESSION_PROBE_PREFIX.len()
+        && span.len == expression_len
 }
 
 /// Whether reformatting `source` into `candidate` provably preserves what the parser sees.

@@ -8,11 +8,14 @@ mod generation;
 mod hierarchy;
 mod layout;
 mod lifecycle;
+mod model_editing;
 mod navigation;
 mod presentation;
+mod project_library_watch;
 mod project_registry;
 mod references_resolver;
 mod symbols;
+mod view_layout;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -68,11 +71,21 @@ struct Backend {
     /// `initialize` precedes every other request.
     runtime_config: Arc<std::sync::OnceLock<RuntimeConfig>>,
     generator_service: Arc<GeneratorService>,
+    project_library_watch: tokio::sync::Mutex<project_library_watch::ProjectLibraryWatch>,
 }
 
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        self.project_library_watch.lock().await.supported = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .is_some_and(|watch| {
+                watch.dynamic_registration == Some(true)
+                    && watch.relative_pattern_support == Some(true)
+            });
         documents::initialize(
             &self.projects,
             &self.config,
@@ -84,6 +97,7 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
+        self.refresh_project_library_watch().await;
         documents::initialized(
             &self.client,
             &self.projects,
@@ -94,7 +108,7 @@ impl LanguageServer for Backend {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        for handle in self.projects.handles() {
+        for handle in self.projects.all_handles() {
             handle.close_session().await.map_err(|error| {
                 let mut failure = tower_lsp::jsonrpc::Error::internal_error();
                 failure.message = error.to_string().into();
@@ -107,6 +121,15 @@ impl LanguageServer for Backend {
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let uri = params.text_document.uri.clone();
         let handles = self.projects.mutation_handles_for_uri(&uri, true).await;
+        if let Some(handle) = self.unadmitted_authoring_handle(&uri) {
+            let _ = handle
+                .store_document_text_fast(
+                    crate::common::util::normalize_file_uri(&uri),
+                    params.text_document.text.clone(),
+                    Some(params.text_document.version),
+                )
+                .await;
+        }
         if handles.is_empty() {
             if let Some(error) = self.projects.admission_error_for_uri(&uri) {
                 self.client.log_message(MessageType::ERROR, error).await;
@@ -127,6 +150,15 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        if let Some(handle) = self.unadmitted_authoring_handle(&params.text_document.uri) {
+            let _ = handle
+                .apply_document_content_edit(
+                    crate::common::util::normalize_file_uri(&params.text_document.uri),
+                    params.text_document.version,
+                    params.content_changes.clone(),
+                )
+                .await;
+        }
         let handles = self
             .projects
             .mutation_handles_for_uri(&params.text_document.uri, true)
@@ -144,6 +176,14 @@ impl LanguageServer for Backend {
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        if let Some(handle) = self.unadmitted_authoring_handle(&params.text_document.uri) {
+            let _ = handle
+                .set_document_open(
+                    crate::common::util::normalize_file_uri(&params.text_document.uri),
+                    false,
+                )
+                .await;
+        }
         let handles = self
             .projects
             .mutation_handles_for_uri(&params.text_document.uri, false)
@@ -163,7 +203,25 @@ impl LanguageServer for Backend {
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         let mut ordinary_changes = Vec::new();
         let mut project_inputs_changed = false;
+        let declared_libraries = if params
+            .changes
+            .iter()
+            .any(|change| change.typ != FileChangeType::CHANGED)
+        {
+            self.projects.declared_library_paths()
+        } else {
+            Default::default()
+        };
         for change in params.changes {
+            if change.typ != FileChangeType::CHANGED
+                && ProjectRegistry::declared_library_topology_changed(
+                    &declared_libraries,
+                    &change.uri,
+                )
+            {
+                project_inputs_changed = true;
+                continue;
+            }
             if change
                 .uri
                 .to_file_path()
@@ -178,10 +236,24 @@ impl LanguageServer for Backend {
                 })
                 .unwrap_or(false)
             {
-                project_inputs_changed = true;
+                project_inputs_changed |= self.projects.is_project_watch_uri(&change.uri);
                 continue;
             }
-            ordinary_changes.push(change);
+            // Directory-parent watches also produce events for unrelated entries. Only source
+            // files enter semantic file-change routing; project inputs were handled above.
+            if change
+                .uri
+                .to_file_path()
+                .ok()
+                .is_some_and(|path| sysml_query::source::is_sysml_like(&path))
+                && (self.projects.is_project_watch_uri(&change.uri)
+                    || !self
+                        .projects
+                        .handles_admitting_library_uri(&change.uri)
+                        .is_empty())
+            {
+                ordinary_changes.push(change);
+            }
         }
         if project_inputs_changed {
             let previous_workspace_uris = self
@@ -199,6 +271,7 @@ impl LanguageServer for Backend {
                 })
                 .collect::<Vec<_>>();
             self.projects.rediscover().await;
+            self.refresh_project_library_watch().await;
             for uri in previous_workspace_uris {
                 if self.projects.existing_handle_for_uri(&uri).is_none() {
                     self.client.publish_diagnostics(uri, Vec::new(), None).await;
@@ -242,6 +315,29 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
+        let settings = params.settings.get("spec42").unwrap_or(&params.settings);
+        if let Some(hints) = settings.get("inlayHints") {
+            if let (Some(runtime), Ok(hints)) = (
+                self.runtime_config.get(),
+                serde_json::from_value(hints.clone()),
+            ) {
+                let changed = {
+                    let mut current = runtime.inlay_hints.lock().expect("inlay hint settings");
+                    std::mem::replace(&mut *current, hints) != hints
+                };
+                if changed {
+                    documents::refresh_inlay_hints(&self.client, &self.runtime_config).await;
+                }
+            }
+            // VS Code pushes the `spec42.inlayHints` section alone; that payload says nothing
+            // about libraries. A client that pushes more is reconfigured as before.
+            if settings
+                .as_object()
+                .is_some_and(|section| section.keys().all(|key| key == "inlayHints"))
+            {
+                return;
+            }
+        }
         self.projects
             .set_library_defaults(documents::configured_library_paths(
                 &self.config,
@@ -533,6 +629,7 @@ impl LanguageServer for Backend {
             features::code_action(
                 &state,
                 params.text_document.uri,
+                params.range,
                 &params.context.diagnostics,
                 perf_logging_enabled,
                 versioned,
@@ -563,8 +660,21 @@ impl LanguageServer for Backend {
     }
 
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
-        let state = self.state_for_uri(&params.text_document.uri)?;
-        features::inlay_hint(&state, params.text_document.uri, params.range)
+        let state = self.source_state_for_uri(&params.text_document.uri)?;
+        require_current_analysis(&state)?;
+        let settings = *self
+            .runtime_config
+            .get()
+            .expect("initialize precedes all other LSP requests")
+            .inlay_hints
+            .lock()
+            .expect("inlay hint settings");
+        Ok(Some(features::inlay_hint(
+            &state,
+            params.text_document.uri,
+            params.range,
+            settings,
+        )))
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
@@ -576,7 +686,9 @@ impl LanguageServer for Backend {
         &self,
         params: SemanticTokensParams,
     ) -> Result<Option<SemanticTokensResult>> {
-        let state = self.state_for_uri(&params.text_document.uri)?;
+        // Highlighting reads only the editor text and its parse, so it must keep answering while
+        // a rebuild is pending; refusing would leave newly scrolled-in text unhighlighted.
+        let state = self.source_state_for_uri(&params.text_document.uri)?;
         let cfg = self
             .runtime_config
             .get()
@@ -603,7 +715,7 @@ impl LanguageServer for Backend {
         &self,
         params: SemanticTokensRangeParams,
     ) -> Result<Option<SemanticTokensRangeResult>> {
-        let state = self.state_for_uri(&params.text_document.uri)?;
+        let state = self.source_state_for_uri(&params.text_document.uri)?;
         let cfg = self
             .runtime_config
             .get()
@@ -670,6 +782,21 @@ impl LanguageServer for Backend {
 }
 
 impl Backend {
+    async fn refresh_project_library_watch(&self) {
+        self.project_library_watch
+            .lock()
+            .await
+            .update(&self.client, &self.projects)
+            .await;
+    }
+
+    // Failed admission disables semantic queries and analysis, but the authoring owner must keep
+    // accepting editor revisions so recovery cannot replace unsaved text with an on-disk version.
+    fn unadmitted_authoring_handle(&self, uri: &Url) -> Option<WorkspaceHandle> {
+        self.projects.admission_error_for_uri(uri)?;
+        self.projects.existing_handle_for_uri(uri)
+    }
+
     /// Groups file-change events by the project they resolve to and applies each project's group
     /// as one batch, so one file operation on many URIs becomes one semantic publication per
     /// project rather than one per event. Shared by `did_change_watched_files` and
@@ -954,19 +1081,22 @@ impl Backend {
             height,
             color_scheme,
             disclosure,
+            positions,
         } = params;
         let width = canvas_size(width, 960.0);
         let height = canvas_size(height, 640.0);
         let scheme = color_scheme.unwrap_or_else(|| "light".into());
         let disclosure = disclosure.unwrap_or_default();
-        let svg = tokio::task::spawn_blocking(move || {
+        let positions = positions.unwrap_or_default();
+        let drawing = tokio::task::spawn_blocking(move || {
             let theme = diagram_draw::theme::theme_for_scheme(&scheme);
-            diagram_draw::render_svg_from_payload_with_options(
+            diagram_draw::pipeline::render_svg_with_manual_layout(
                 &product,
                 theme,
                 width,
                 height,
                 Some(&disclosure),
+                &positions,
             )
         })
         .await
@@ -980,7 +1110,8 @@ impl Backend {
             model_digest,
             view_handle,
             presentation_revision,
-            svg,
+            svg: drawing.svg,
+            frames: drawing.frames,
             engine: DrawEngine::Native,
         })
     }
@@ -1066,6 +1197,7 @@ pub async fn run(config: Arc<Spec42Config>, server_name: &str) {
         server_name: server_name.clone(),
         runtime_config: Arc::clone(&runtime_config),
         generator_service: Arc::clone(&generator_service),
+        project_library_watch: Default::default(),
     })
     // TODO(follow-up): Model projections and diagrams return as generator plugins consuming
     // typed immutable-model queries. Do not restore the legacy graph DTO custom methods.
@@ -1080,6 +1212,14 @@ pub async fn run(config: Arc<Spec42Config>, server_name: &str) {
         Backend::spec42_diagram_presentation,
     )
     .custom_method("spec42/diagram", Backend::spec42_diagram)
+    .custom_method("spec42/modelEdit", Backend::spec42_model_edit)
+    .custom_method(
+        "spec42/modelEditAffordances",
+        Backend::spec42_model_edit_affordances,
+    )
+    .custom_method("spec42/modelEditTypes", Backend::spec42_model_edit_types)
+    .custom_method("spec42/viewSuggestions", Backend::spec42_view_suggestions)
+    .custom_method("spec42/viewLayout", Backend::spec42_view_layout)
     .custom_method("spec42/layout", Backend::spec42_layout)
     .custom_method("spec42/draw", Backend::spec42_draw)
     .custom_method(
@@ -1138,6 +1278,140 @@ mod analysis_policy_tests {
         assert_eq!(
             require_current_analysis(&state).unwrap_err().code,
             tower_lsp::jsonrpc::ErrorCode::InternalError
+        );
+    }
+
+    #[tokio::test]
+    async fn semantic_tokens_answer_while_analysis_is_not_current_and_reject_unparsed_documents() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("model.sysml");
+        let text = "package P {\n  part def Motor;\n}\n";
+        std::fs::write(&source, text).unwrap();
+        let root_url = Url::from_directory_path(temp.path()).unwrap();
+        let uri = crate::common::util::normalize_file_uri(&Url::from_file_path(&source).unwrap());
+
+        let projects = ProjectRegistry::new(
+            sysml_query::Services::default(),
+            None,
+            sysml_query::StandardLibraryAvailability::Unavailable,
+        );
+        projects
+            .configure(vec![root_url], Vec::new(), Vec::new())
+            .await;
+        let handle = projects.handles().pop().unwrap();
+
+        let runtime_config = Arc::new(std::sync::OnceLock::new());
+        runtime_config.set(RuntimeConfig::default()).unwrap();
+        let config = Arc::new(Spec42Config::default());
+        let (service, _socket) = LspService::build(move |client| Backend {
+            client,
+            projects: projects.clone(),
+            config: Arc::clone(&config),
+            start_time: Instant::now(),
+            server_name: "spec42-test".to_string(),
+            runtime_config: Arc::clone(&runtime_config),
+            generator_service: Arc::new(GeneratorService::new()),
+            project_library_watch: Default::default(),
+        })
+        .finish();
+        let backend = service.inner();
+
+        let full_params = SemanticTokensParams {
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+        };
+        let range_params = SemanticTokensRangeParams {
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range {
+                start: Position::new(0, 0),
+                end: Position::new(2, 1),
+            },
+        };
+
+        // Updating, CancelledRetained, and FailedRetained all fail require_current_analysis,
+        // yet semantic token handlers must keep answering from the parsed source snapshot.
+        let uri_for_init = uri.clone();
+        handle
+            .mutate_for_test(move |state| {
+                state.index.insert(
+                    uri_for_init.clone(),
+                    crate::session::state::IndexEntry::for_test(&uri_for_init, text),
+                );
+                state.session.complete_startup();
+            })
+            .await
+            .unwrap();
+        for phase in ["updating", "cancelled", "failed"] {
+            handle
+                .mutate_for_test(move |state| {
+                    state.session.invalidate_inputs();
+                    match phase {
+                        "updating" => {}
+                        "cancelled" => state.session.finish_preparation_cancelled(),
+                        "failed" => state.session.finish_preparation_failure(),
+                        _ => unreachable!(),
+                    }
+                })
+                .await
+                .unwrap();
+            assert!(
+                require_current_analysis(&handle.snapshot()).is_err(),
+                "{phase} must not satisfy require_current_analysis"
+            );
+
+            let full = backend
+                .semantic_tokens_full(full_params.clone())
+                .await
+                .unwrap_or_else(|err| panic!("semantic_tokens_full failed during {phase}: {err:?}"))
+                .expect("expected full semantic tokens");
+            let SemanticTokensResult::Tokens(full_tokens) = full else {
+                panic!("expected full tokens variant");
+            };
+            assert!(!full_tokens.data.is_empty());
+
+            let range = backend
+                .semantic_tokens_range(range_params.clone())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("semantic_tokens_range failed during {phase}: {err:?}")
+                })
+                .expect("expected range semantic tokens");
+            let SemanticTokensRangeResult::Tokens(range_tokens) = range else {
+                panic!("expected range tokens variant");
+            };
+            assert!(!range_tokens.data.is_empty());
+        }
+
+        // When parsing itself has not finished (syntax is None), both handlers still return
+        // ContentModified rather than empty or lexer-only tokens.
+        let uri_for_mutate = uri.clone();
+        handle
+            .mutate_for_test(move |state| {
+                let mut entry = crate::session::state::IndexEntry::for_test(&uri_for_mutate, text);
+                entry.parsed = None;
+                state.index.insert(uri_for_mutate, entry);
+            })
+            .await
+            .unwrap();
+
+        let full_err = backend
+            .semantic_tokens_full(full_params)
+            .await
+            .expect_err("unparsed document must reject semantic_tokens_full");
+        assert_eq!(
+            full_err.code,
+            tower_lsp::jsonrpc::ErrorCode::ContentModified
+        );
+        let range_err = backend
+            .semantic_tokens_range(range_params)
+            .await
+            .expect_err("unparsed document must reject semantic_tokens_range");
+        assert_eq!(
+            range_err.code,
+            tower_lsp::jsonrpc::ErrorCode::ContentModified
         );
     }
 }

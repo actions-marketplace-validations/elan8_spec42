@@ -2,6 +2,44 @@
 
 Guidance for building, testing, and contributing to Spec42.
 
+## User documentation and releases
+
+The [versioned user guide](https://elan8.github.io/spec42/) is built from `docs/user/` and selected
+generated reference pages. See [site authoring, preview and release policy](docs-site/README.md).
+Update affected user guides before every major or minor release; patch releases also publish a
+snapshot. Release preflight checks the site build and links. After publishing, verify that the
+separate **Documentation** workflow succeeds and the new version appears in the selector.
+
+### VS Code extension publication
+
+The **Release** workflow builds and smoke-tests a VSIX per supported operating system and
+architecture (`linux-x64`, `darwin-x64`, `darwin-arm64`, and `win32-x64`). The VSIXs attached to
+the GitHub release are also published to Visual Studio Marketplace and Open VSX using GitHub
+OIDC trusted publishing.
+
+One-time setup for `elan8/spec42`:
+
+1. In GitHub repository **Settings > Environments**, create `marketplace-release`. Under deployment
+   branches and tags, select only release tags matching `v*`. Protect release tag creation and
+   changes to `.github/workflows/release.yml` through repository rules. Leave required reviewers
+   unset if automatic publication is desired.
+2. In [Visual Studio Marketplace publisher management](https://marketplace.visualstudio.com/manage),
+   open publisher `Elan8`, select **Trusted Publishing**, and create a policy with repository owner
+   `elan8`, repository `spec42`, workflow `release.yml`, and environment `marketplace-release`.
+3. In [Open VSX Trusted Publishers](https://open-vsx.org/user-settings/trusted-publishers), register
+   the same repository, workflow and environment for namespace `Elan8`, extension `spec42`. The
+   account must have signed the publisher agreement and own the verified namespace. If the extension
+   has no active version, publish an existing VSIX manually first and then register its trusted publisher.
+4. Merge the workflow changes before creating the next version tag. Push the version tag to run the
+   release. The manual workflow can also publish when dispatched from the matching tag. A manual
+   dispatch from a branch can create a GitHub release but does not publish to the registries.
+5. Confirm that the release and both registry listings have all four target packages. If one registry
+   fails, rerun the failed publishing job in GitHub Actions. Existing versions for each platform are
+   skipped during retry. The workflow does not require `VSCE_PAT` or `OVSX_PAT` secrets.
+
+See the [Microsoft trusted publishing instructions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)
+and [Open VSX trusted publishing instructions](https://blogs.eclipse.org/post/tamas-cservenak/trusted-publishing-open-vsx).
+
 ## Architecture
 
 The enduring architecture — which crate is the authority for what, the services consumers work
@@ -125,7 +163,7 @@ bash scripts/fetch-kpar-libraries-bundle.sh
 Optional override for a custom stdlib cache directory:
 
 ```powershell
-$env:SPEC42_STDLIB_KPAR_DIR = 'C:\path\to\sysml-stdlib-kpar-2026-04'
+$env:SPEC42_STDLIB_KPAR_DIR = 'C:\path\to\sysml-stdlib-kpar-2026-05'
 cargo build -p spec42
 ```
 
@@ -210,6 +248,38 @@ To build against a local parser checkout, uncomment the `[patch."https://…"]` 
 `.cargo/config.toml`. The patch key is the git URL -- a `[patch.crates-io]` entry resolves nothing,
 because the workspace no longer depends on the published crate. Comment it out again before
 producing evidence for a bump; an active patch changes what the graph resolves.
+
+### Updating the OMG SysML release
+
+The release (`config/standard-library.json`) pins the standard library, the vendored textual
+BNF, the library fixtures under `tests/snapshots/sysml.library` and the OMG corpus baseline. One
+command moves all of them:
+
+```sh
+node scripts/bump-sysml-release.mjs 2026-06 --plan   # what would change; writes nothing
+node scripts/bump-sysml-release.mjs 2026-06          # do it
+```
+
+It fetches the tag, regenerates the library config from the release's own archives, replaces the
+library fixtures (reporting which sources changed), re-vendors the BNF and updates the production
+counts, renames the release and the archive names wherever the repository mentions them, runs the
+generators, `cargo snapshot update` and the OMG corpus, and re-records the corpus baseline. It
+prints a report with a **Review before committing** list. What it leaves for a person:
+
+- **A library that is new in the release** has no resource URLs to take over from the config; the
+  script stops and says which one to add.
+- **Pins on a library version** (`versionConstraint` in a test) are reported, not changed: they
+  say what a test means, and the bundled library satisfies a bare pin of the same major version.
+- **Snapshot and corpus changes beyond digests** are summarised. Read them: they are the effect of
+  the new release on Spec42, and the corpus line says how many diagnostics it gained or lost.
+- A fixture that holds a formatted copy of its library file (spaces for tabs, SysML-reserved
+  names quoted) is compared ignoring whitespace and quotes, so only real content changes
+  rewrite it; a replaced one may need its reserved names quoted again.
+
+Run the local gate afterwards, as for any change (`scripts/minici.sh`). The parser has its own
+grammar pin (`docs/conformance-target` there) and is updated separately, above; bump the parser
+first when the release changes the grammar. `Rehearse a SysML release` (Actions) runs the same
+command with `--plan` against the newest release tag every week, so a bump never starts cold.
 
 ### Retiring a string heuristic
 
@@ -404,9 +474,9 @@ scope for binaries that predate versioned diagnostic delivery.
 Hosts emit `backend:publication` records with a complete `editorVersions` map and model digest, plus
 preparation and queue time, construction wall time, canonical parse/lower/resolve/evaluate/index/check
 costs, admission and diagnostic fanout. The construction `resolutionTotalMs` contains its
-resolve/evaluate/index/check subphases; do not add it to those subphases. `namespaceChecksMs` is
-measured inside `checksMs`; do not add it to the containing check duration. Missing phase records
-remain explicit `null` values.
+resolve/evaluate/index/check subphases; do not add it to those subphases. `namespaceChecksMs` sums
+the namespace checks of documents that may be checked at the same time, so it can exceed `checksMs`;
+do not add it to the containing check duration. Missing phase records remain explicit `null` values.
 
 `libraryClosureMs` measures canonical source selection against the immutable admitted library
 inventory, including open-library overlays. It is within `preparationMs`, separately from
@@ -448,7 +518,7 @@ After building the optimized host, run `npm ci` in `vscode/diagram-renderer` and
 native view. No benchmark command downloads VS Code or model libraries. For example, from `vscode`:
 
 ```powershell
-node scripts/benchmark-view-refresh.mjs --code C:/tools/VSCode/Code.exe --server ../target/release/spec42.exe --workspace ../../sysml-robot-vacuum-cleaner --document ../../sysml-robot-vacuum-cleaner/model/Root.sysml --library-input ../.cache/sysml-stdlib-kpar-2026-04 --library-input ../../sysml-domain-libraries/model --output ../target/editor-view-robot.json
+node scripts/benchmark-view-refresh.mjs --code C:/tools/VSCode/Code.exe --server ../target/release/spec42.exe --workspace ../../sysml-robot-vacuum-cleaner --document ../../sysml-robot-vacuum-cleaner/model/Root.sysml --library-input ../.cache/sysml-stdlib-kpar-2026-05 --library-input ../../sysml-domain-libraries/model --output ../target/editor-view-robot.json
 ```
 
 Supply every admitted external source/archive root with `--library-input`, and the same pinned bundle

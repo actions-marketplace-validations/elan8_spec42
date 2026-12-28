@@ -280,6 +280,23 @@ pub fn collect_compartments(
     imports.extend(detail_items(attributes, "imports"));
 
     let mut collapsible_sections = Vec::new();
+    // A use case's objective compartment (SysML Table 23): its documentation, one line each.
+    if let Some(objective) = attributes.get("objective").and_then(Value::as_str) {
+        let items: Vec<DetailItem> = objective
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| normalize_detail_item(&Value::String(line.to_owned())))
+            .collect();
+        if !items.is_empty() {
+            collapsible_sections.push(Section {
+                key: "objective".into(),
+                title: "objective".into(),
+                items,
+                collapsed: false,
+            });
+        }
+    }
     if let Some(typed_compartments) = attributes
         .get("typedCompartments")
         .and_then(Value::as_array)
@@ -405,7 +422,13 @@ pub fn collect_compartments(
 
     let fallback = |key: &str| detail_items(attributes, key);
     Compartments {
-        stereotype: if kind.is_empty() {
+        stereotype: if attributes
+            .get("requiredConstraint")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            "require constraint".to_string()
+        } else if kind.is_empty() {
             "element".to_string()
         } else if attributes.get("authoredReference").and_then(Value::as_bool) == Some(true) {
             format!("ref {kind}")
@@ -1068,16 +1091,23 @@ const NOTATION_KEYWORDS: &[(&str, &str)] = &[
     ("MetadataDefinition", "metadata def"),
     ("MetadataUsage", "metadata"),
     ("ReferenceUsage", "ref"),
+    ("Package", "package"),
+    ("LibraryPackage", "library package"),
 ];
+
+/// The textual-notation keyword of a metaclass (`InterfaceDefinition` → `interface def`).
+pub(crate) fn notation_keyword(metaclass: &str) -> Option<&'static str> {
+    NOTATION_KEYWORDS
+        .iter()
+        .find(|(name, _)| *name == metaclass)
+        .map(|(_, keyword)| *keyword)
+}
 
 pub fn format_stereotype(kind: &str) -> String {
     let (reference, kind) = kind
         .strip_prefix("ref ")
         .map_or((false, kind), |kind| (true, kind));
-    let keyword = NOTATION_KEYWORDS
-        .iter()
-        .find(|(k, _)| *k == kind)
-        .map(|(_, v)| *v);
+    let keyword = notation_keyword(kind);
     let text = keyword
         .map(str::to_string)
         .unwrap_or_else(|| kind.replace('_', " "));
@@ -1088,6 +1118,37 @@ pub fn format_stereotype(kind: &str) -> String {
     }
 }
 
+/// Height of the folder tab drawn above a package's body (SysML 8.2.3.5).
+pub const PACKAGE_TAB_HEIGHT: f64 = 12.0;
+
+/// The folder tab of a package: a small box above the left of its body, sharing its stroke.
+fn package_tab(
+    width: f64,
+    stroke_width: f64,
+    theme: &Theme,
+    options: &RenderNodeOptions<'_>,
+) -> Element {
+    let tab_width = (width * 0.35).clamp(36.0, 96.0);
+    Element::new("rect")
+        .attr("class", "sysml-package-tab")
+        .attr_f("x", 0.0)
+        .attr_f("y", -PACKAGE_TAB_HEIGHT)
+        .attr_f("width", tab_width)
+        .attr_f("height", PACKAGE_TAB_HEIGHT)
+        // Unfilled: layout and routing size the body only, so an edge that reaches the package's
+        // top under the tab must stay visible, arrowhead included.
+        .style("fill", "none")
+        .style(
+            "stroke",
+            if options.selected {
+                theme.highlight
+            } else {
+                options.stroke_color
+            },
+        )
+        .style("stroke-width", format!("{}px", n(stroke_width)))
+}
+
 pub struct RenderNodeOptions<'a> {
     pub x: f64,
     pub y: f64,
@@ -1095,6 +1156,7 @@ pub struct RenderNodeOptions<'a> {
     pub height: f64,
     pub node_class: String,
     pub data_element_name: &'a str,
+    pub heading: Option<&'a str>,
     pub stroke_color: &'a str,
     pub selected: bool,
     pub chrome: crate::node_notation::NodeChrome,
@@ -1148,6 +1210,15 @@ pub fn render_node(compartments: &Compartments, options: RenderNodeOptions<'_>) 
         )
         .attr("data-element-name", options.data_element_name);
 
+    if options.chrome.package_tab {
+        node = node.child(package_tab(
+            options.width,
+            body.stroke_width_px,
+            theme,
+            &options,
+        ));
+    }
+
     node = node.child(
         Element::new("rect")
             .attr_f("width", options.width)
@@ -1195,7 +1266,12 @@ pub fn render_node(compartments: &Compartments, options: RenderNodeOptions<'_>) 
             .attr_f("x", header.center_x)
             .attr_f("y", header.stereotype_baseline)
             .attr("text-anchor", "middle")
-            .text(format_stereotype(&compartments.stereotype))
+            .text(
+                options
+                    .heading
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format_stereotype(&compartments.stereotype)),
+            )
             .style("font-size", format!("{}px", n(STEREOTYPE_FONT_SIZE)))
             .style("fill", theme.text_secondary),
     );

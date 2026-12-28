@@ -573,17 +573,24 @@ impl SemanticModelBuilder {
         if let Some(typing) = &node.value.typing {
             self.lower_typing_relationship_impl(document, declaration, typing, false, None)?;
         }
-        for relationship in [
-            node.value.subsets.as_ref(),
-            node.value.redefines.as_ref(),
-            node.value.references.as_ref(),
-            node.value.crosses.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        for relationship in [node.value.subsets.as_ref(), node.value.redefines.as_ref()]
+            .into_iter()
+            .flatten()
         {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::Crosses,
+            &node.value.crosses,
+        )?;
         self.lower_requirement_shaped_body(document, declaration, &node.value.body, family)
     }
 
@@ -697,10 +704,13 @@ impl SemanticModelBuilder {
                 // A dotted `allocate` end keeps its `AllocateSource` / `AllocateTarget` role --
                 // the resolver walks both hop-by-hop (`member_access_slots`), and the endpoint
                 // completeness check reads them by kind. Every other operand role (`satisfy`,
-                // `bind`, flows, …) is only recognised by the lexical pass, which does not walk a
+                // flows, …) is only recognised by the lexical pass, which does not walk a
                 // dotted chain, so those stay `MemberAccessOperand`.
                 let member_access_kind = match kind {
-                    ReferenceKind::AllocateSource | ReferenceKind::AllocateTarget => kind,
+                    ReferenceKind::AllocateSource
+                    | ReferenceKind::AllocateTarget
+                    | ReferenceKind::BindSource
+                    | ReferenceKind::BindTarget => kind,
                     _ => ReferenceKind::MemberAccessOperand,
                 };
                 if self
@@ -946,9 +956,17 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.subsets {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
-        if let Some(relationship) = &node.value.references {
+        // `requirement massReq :>> massReq { ... }` redefines the requirement the enclosing one
+        // inherits, which is what lets its body name the features that requirement provides.
+        if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
         self.lower_requirement_def_body(document, declaration, &node.value.body)
     }
 
@@ -1013,6 +1031,12 @@ impl SemanticModelBuilder {
         match &element.value {
             RequirementDefBodyElement::ExtendedDefinition(node) => {
                 self.lower_extended_definition(document, Some(owner), node)?;
+            }
+            RequirementDefBodyElement::Package(node) => {
+                self.lower_package(document, Some(owner), node)?
+            }
+            RequirementDefBodyElement::LibraryPackage(node) => {
+                self.lower_library_package(document, Some(owner), node)?
             }
             RequirementDefBodyElement::ExtendedUsage(node) => {
                 self.lower_extended_usage(document, Some(owner), node)?;
@@ -1769,6 +1793,9 @@ impl SemanticModelBuilder {
         };
         for element in elements {
             match &element.value {
+                UseCaseDefBodyElement::Dependency(node) => {
+                    self.lower_dependency(document, Some(owner), node)?;
+                }
                 UseCaseDefBodyElement::ExtendedDefinition(node) => {
                     self.lower_extended_definition(document, Some(owner), node)?;
                 }

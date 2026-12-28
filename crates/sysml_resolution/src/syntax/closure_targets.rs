@@ -13,7 +13,8 @@ use sysml_v2_parser::ast::{
     MetadataUsage, Package, PackageBody, PackageBodyElement, PartDef, PartDefBody,
     PartDefBodyElement, PartUsage, PartUsageBody, PartUsageBodyElement, PortBody, PortBodyElement,
     PortDef, PortDefBody, PortDefBodyElement, PortUsage, QualifiedIdentification, RefDecl,
-    RootElement, ViewBody, ViewBodyElement, ViewDef, ViewDefBody, ViewDefBodyElement, ViewUsage,
+    RenderingUsage, RootElement, ViewBody, ViewBodyElement, ViewDef, ViewDefBody,
+    ViewDefBodyElement, ViewRenderingForm, ViewRenderingUsage, ViewUsage,
 };
 use sysml_v2_parser::{Node, ParsedDocument as ParsedRoot};
 
@@ -54,6 +55,19 @@ fn subsetting_target<'a>(
     document
         .qualified_reference(target)
         .map(|view| view.authored_text())
+}
+
+/// Pushes the target of every reference- or cross-subsetting clause.
+fn push_single_target_references(
+    document: &ParsedRoot,
+    relationships: &[sysml_v2_parser::ast::Node<sysml_v2_parser::ast::SingleTargetSubsetting>],
+    out: &mut RefSink,
+) {
+    for relationship in relationships {
+        if let Some(view) = document.qualified_reference(relationship.value.target) {
+            push_type_reference(view.authored_text(), out);
+        }
+    }
 }
 
 pub(super) fn typing_target_display(
@@ -145,6 +159,9 @@ pub(crate) fn walk_package_body_element_type_refs(
         PackageBodyElement::ViewUsage(view) => {
             walk_view_usage_type_refs(document, &view.value, out)
         }
+        PackageBodyElement::RenderingUsage(rendering) => {
+            walk_rendering_usage_type_refs(document, &rendering.value, out)
+        }
         _ => {}
     }
 }
@@ -153,8 +170,17 @@ fn walk_view_def_type_refs(document: &ParsedRoot, view: &ViewDef, out: &mut RefS
     push_optional_typing_reference(document, view.specializes.as_deref(), out);
     if let ViewDefBody::Brace { elements, .. } = &view.body {
         for member in elements {
-            if let ViewDefBodyElement::ViewUsage(nested) = &member.value {
-                walk_view_usage_type_refs(document, &nested.value, out);
+            match &member.value {
+                ViewDefBodyElement::ViewUsage(nested) => {
+                    walk_view_usage_type_refs(document, &nested.value, out)
+                }
+                ViewDefBodyElement::ViewRendering(rendering) => {
+                    walk_view_rendering_type_refs(document, &rendering.value, out)
+                }
+                ViewDefBodyElement::RenderingUsage(rendering) => {
+                    walk_rendering_usage_type_refs(document, &rendering.value, out)
+                }
+                _ => {}
             }
         }
     }
@@ -164,10 +190,50 @@ fn walk_view_usage_type_refs(document: &ParsedRoot, view: &ViewUsage, out: &mut 
     push_optional_typing_reference(document, view.typing.as_deref(), out);
     if let ViewBody::Brace { elements, .. } = &view.body {
         for member in elements {
-            if let ViewBodyElement::ViewUsage(nested) = &member.value {
-                walk_view_usage_type_refs(document, &nested.value, out);
+            match &member.value {
+                ViewBodyElement::ViewUsage(nested) => {
+                    walk_view_usage_type_refs(document, &nested.value, out)
+                }
+                ViewBodyElement::ViewRendering(rendering) => {
+                    walk_view_rendering_type_refs(document, &rendering.value, out)
+                }
+                ViewBodyElement::RenderingUsage(rendering) => {
+                    walk_rendering_usage_type_refs(document, &rendering.value, out)
+                }
+                _ => {}
             }
         }
+    }
+}
+
+/// A `render` member: the rendering its short form names, and what the declared form is typed
+/// by or specializes. A rendering library is reached only through these.
+fn walk_view_rendering_type_refs(
+    document: &ParsedRoot,
+    rendering: &ViewRenderingUsage,
+    out: &mut RefSink,
+) {
+    if let ViewRenderingForm::Reference(target) = rendering.form {
+        push_optional_type_reference(reference_text(document, Some(target)).as_deref(), out);
+    }
+    push_optional_typing_reference(document, rendering.typing.as_deref(), out);
+    for relationship in [&rendering.subsets, &rendering.redefines] {
+        push_optional_type_reference(subsetting_target(document, relationship.as_deref()), out);
+    }
+}
+
+/// A `rendering` usage's type and the renderings it specializes.
+fn walk_rendering_usage_type_refs(
+    document: &ParsedRoot,
+    rendering: &RenderingUsage,
+    out: &mut RefSink,
+) {
+    push_optional_type_reference(
+        reference_text(document, rendering.type_name).as_deref(),
+        out,
+    );
+    for relationship in [&rendering.subsets, &rendering.redefines] {
+        push_optional_type_reference(subsetting_target(document, relationship.as_deref()), out);
     }
 }
 
@@ -323,14 +389,8 @@ pub(crate) fn walk_port_usage_type_refs(
         subsetting_target(document, port_usage.redefines.as_deref()),
         out,
     );
-    push_optional_type_reference(
-        subsetting_target(document, port_usage.references.as_deref()),
-        out,
-    );
-    push_optional_type_reference(
-        subsetting_target(document, port_usage.crosses.as_deref()),
-        out,
-    );
+    push_single_target_references(document, &port_usage.references, out);
+    push_single_target_references(document, &port_usage.crosses, out);
     if let Some((subsets, _)) = &port_usage.subsets {
         for target in &subsets.value.target {
             push_optional_type_reference(reference_text(document, Some(*target)).as_deref(), out);
@@ -374,14 +434,8 @@ pub(crate) fn walk_attribute_usage_type_refs(
         subsetting_target(document, attribute_usage.redefines.as_deref()),
         out,
     );
-    push_optional_type_reference(
-        subsetting_target(document, attribute_usage.references.as_deref()),
-        out,
-    );
-    push_optional_type_reference(
-        subsetting_target(document, attribute_usage.crosses.as_deref()),
-        out,
-    );
+    push_single_target_references(document, &attribute_usage.references, out);
+    push_single_target_references(document, &attribute_usage.crosses, out);
     if let Some(value) = attribute_usage.value.as_deref() {
         walk_expression_reference_targets(document, &value.expression, out);
     }
@@ -424,11 +478,8 @@ pub(crate) fn walk_default_reference_usage_type_refs(
 ) {
     push_optional_typing_reference(document, usage.typing.as_deref(), out);
     push_optional_type_reference(subsetting_target(document, usage.redefines.as_deref()), out);
-    push_optional_type_reference(
-        subsetting_target(document, usage.references.as_deref()),
-        out,
-    );
-    push_optional_type_reference(subsetting_target(document, usage.crosses.as_deref()), out);
+    push_single_target_references(document, &usage.references, out);
+    push_single_target_references(document, &usage.crosses, out);
     if let Some(value) = usage.value.as_deref() {
         walk_expression_reference_targets(document, &value.expression, out);
     }
@@ -816,7 +867,9 @@ pub(super) fn walk_expression_reference_targets(
         Expression::UnaryOp { operand, .. } => {
             walk_expression_reference_targets(document, operand, out);
         }
-        Expression::Classification { metaclass } => {
+        // `operand @@ Metaclass`: both operands are references, and the metaclass is a type.
+        Expression::MetaClassification { operand, metaclass } => {
+            push_optional_type_reference(reference_text(document, Some(*operand)).as_deref(), out);
             push_optional_type_reference(
                 reference_text(document, Some(*metaclass)).as_deref(),
                 out,
@@ -886,6 +939,33 @@ mod tests {
                 .closure_facts()
                 .type_reference_targets,
             ["Domain::Wheel", "Other::Transport"]
+        );
+    }
+
+    /// `render Spec42ViewRenderings::asSatisfactionMatrix;`, as Create View writes it, has no
+    /// import: the rendering library is admitted only if the render target seeds its package.
+    #[test]
+    fn a_view_render_target_seeds_its_package() {
+        let parsed = SyntaxAuthority::new().parse_text(
+            "package App { view m : Views::GridView { render Renderings::asMatrix; } \
+             view def D { render Other::asTable; } }",
+        );
+        assert!(parsed.is_clean(), "render members should parse");
+        assert_eq!(
+            parsed.closure_facts().type_reference_targets,
+            ["Views::GridView", "Renderings::asMatrix", "Other::asTable"]
+        );
+    }
+
+    #[test]
+    fn a_rendering_usage_seeds_the_renderings_it_specializes() {
+        let parsed = SyntaxAuthority::new().parse_text(
+            "package App { rendering mine : Kinds::Rendering :> Renderings::asMatrix; }",
+        );
+        assert!(parsed.is_clean(), "a rendering usage should parse");
+        assert_eq!(
+            parsed.closure_facts().type_reference_targets,
+            ["Kinds::Rendering", "Renderings::asMatrix"]
         );
     }
 

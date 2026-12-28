@@ -13,8 +13,6 @@ permissions:
 
 env:
   VSCODE_TEST_VERSION: "1.106.0"
-  # Keep in sync with `channel` in rust-toolchain.toml; bump both deliberately.
-  RUST_TOOLCHAIN_VERSION: "1.97.1"
 
 jobs:
   rust-lint:
@@ -27,7 +25,6 @@ jobs:
 
       - uses: ./.github/actions/prepare-rust-ci
         with:
-          components: clippy
           targets: wasm32-unknown-unknown
           install-deny: "true"
 
@@ -105,6 +102,7 @@ jobs:
           SPEC42_REQUIRE_SYSML_RELEASE: "1"
           RUST_MIN_STACK: "16777216"
         run: cargo test -p lsp_server --test lsp_integration lsp_workspace_scan_sysml_release -- --nocapture
+
 
   rust-tests-server:
     name: Rust tests (server)
@@ -326,6 +324,9 @@ jobs:
       - name: LM CLI argv unit tests
         run: cd vscode && npm run test:lm-cli-unit
 
+      - name: Doc42 integration unit tests
+        run: cd vscode && npm run test:doc42-unit
+
       - name: Library view model unit tests
         run: cd vscode && npm run test:library-unit
 
@@ -361,9 +362,7 @@ jobs:
           cache-dependency-path: vscode/package-lock.json
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+        run: rustup toolchain install
 
       - name: Prepare SysML stdlib bundle
         run: |
@@ -484,10 +483,7 @@ jobs:
           cache-dependency-path: vscode/package-lock.json
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-          targets: wasm32-unknown-unknown
+        run: rustup toolchain install && rustup target add wasm32-unknown-unknown
 
       - name: Prepare SysML stdlib bundle
         run: |
@@ -542,18 +538,8 @@ jobs:
       - name: Build server (release for packaging)
         run: cargo build --release -p server
 
-      - name: Configure packaged server path
-        run: |
-          echo "${{ github.workspace }}/target/release" >> $GITHUB_PATH
-          if [ -x "${{ github.workspace }}/target/release/spec42" ]; then
-            chmod +x "${{ github.workspace }}/target/release/spec42" || true
-            echo "SPEC42_SERVER_PATH=${{ github.workspace }}/target/release/spec42" >> $GITHUB_ENV
-            echo "SPEC42_SERVER_PATH set to release binary"
-          else
-            echo "spec42 release binary not found"
-            ls -la "${{ github.workspace }}/target/release" || true
-            exit 1
-          fi
+      - name: Stage packaged Linux server
+        run: install -Dm755 target/release/spec42 vscode/server/linux-x64/spec42
 
       - name: npm ci (vscode)
         run: cd vscode && npm ci
@@ -561,27 +547,22 @@ jobs:
       - name: npm ci (diagram renderer)
         run: cd vscode/diagram-renderer && npm ci
 
-      - name: Build extension
-        run: cd vscode && npm run compile
-
       - name: Package VSIX
-        run: cd vscode && npm run package
+        run: cd vscode && npm run package -- --target linux-x64 --out spec42-linux-x64.vsix
 
       - name: Verify packaged VSIX layout
         run: |
           cd vscode
-          VSIX_FILE="$(find . -maxdepth 1 -name '*.vsix' | head -n 1)"
-          test -n "$VSIX_FILE"
-          node scripts/verify-package-layout.js --vsix "$VSIX_FILE"
+          VERSION="$(node -p "require('./package.json').version")"
+          node scripts/verify-package-layout.js --vsix spec42-linux-x64.vsix --target linux-x64 --version "$VERSION"
 
       - name: Smoke test packaged VSIX activation
         run: |
           cd vscode
           xvfb-run -a node scripts/smoke-vsix-activation.js \
-            --vsix "spec42-*.vsix" \
+            --vsix spec42-linux-x64.vsix \
             --workspace "testFixture/workspaces/single-file" \
-            --doc "testFixture/workspaces/single-file/SurveillanceDrone.sysml" \
-            --server-path "${SPEC42_SERVER_PATH}"
+            --doc "testFixture/workspaces/single-file/SurveillanceDrone.sysml"
 
       - name: Upload package smoke failure artifacts
         if: failure()
@@ -604,10 +585,7 @@ jobs:
           submodules: recursive
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-          targets: wasm32-wasip2
+        run: rustup toolchain install && rustup target add wasm32-wasip2
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -620,15 +598,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+        run: rustup toolchain install
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

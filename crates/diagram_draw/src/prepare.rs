@@ -1,5 +1,5 @@
 //! Port of `prepareViewData` and every shipped-view prepare path (general, interconnection,
-//! sequence, action-flow, state-transition, browser, grid, geometry), including schema-12 typed
+//! sequence, action-flow, state-transition, browser, grid, geometry), including typed
 //! products.
 
 use std::collections::{HashMap, HashSet};
@@ -66,7 +66,6 @@ fn normalize_visualization_payload(data: &Value) -> Value {
                 object.insert("ports".into(), json!([]));
                 object.insert("connectors".into(), json!([]));
                 object.insert("containerGroups".into(), json!([]));
-                object.insert("packageContainerGroups".into(), json!([]));
                 Value::Object(object)
             }
         }
@@ -237,50 +236,6 @@ fn build_behavior_node(node: &Value, defaults: (&str, &str, &str)) -> Value {
     })
 }
 
-fn build_general_package_container_groups(nodes: &[Value]) -> Vec<Value> {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_package: HashMap<String, Vec<String>> = HashMap::new();
-    for node in nodes {
-        let attrs = field(node, "attributes");
-        let qn = {
-            let from_attr = as_string(field(attrs, "qualifiedName"), "");
-            if from_attr.is_empty() {
-                as_string(field(node, "id"), "")
-            } else {
-                from_attr
-            }
-        };
-        let Some(sep) = qn.find("::") else {
-            continue;
-        };
-        if sep == 0 {
-            continue;
-        }
-        let pkg = qn[..sep].to_string();
-        by_package
-            .entry(pkg.clone())
-            .or_insert_with(|| {
-                order.push(pkg.clone());
-                Vec::new()
-            })
-            .push(as_string(field(node, "id"), ""));
-    }
-    if order.len() < 2 {
-        return Vec::new();
-    }
-    order
-        .into_iter()
-        .map(|name| {
-            let member_ids = by_package.remove(&name).unwrap_or_default();
-            json!({
-                "id": format!("package:{name}"),
-                "name": name,
-                "memberIds": member_ids,
-            })
-        })
-        .collect()
-}
-
 fn prepare_graph(graph_input: &Value, visualization: &Value) -> Value {
     let raw_nodes = as_array(field(graph_input, "nodes"));
     let source_nodes: Vec<&Value> = raw_nodes
@@ -385,17 +340,12 @@ fn prepare_graph(graph_input: &Value, visualization: &Value) -> Value {
             })
         })
         .collect();
-    let package_container_groups = build_general_package_container_groups(&nodes);
-    let mut prepared = json!({
+    json!({
         "title": as_string(field(visualization, "selectedViewName"), "SysML View"),
         "view": as_string(field(visualization, "view"), "general-view"),
         "nodes": nodes,
         "edges": edges,
-    });
-    if !package_container_groups.is_empty() {
-        prepared["meta"] = json!({ "packageContainerGroups": package_container_groups });
-    }
-    prepared
+    })
 }
 
 fn normalize_diagram_key(value: &str) -> String {
@@ -2062,6 +2012,13 @@ fn interconnection_scene_from_typed_projection(
                         Some(direction) => format!("{direction} {kind}"),
                         None => kind.to_string(),
                     }
+                } else if notation_role == "definition" {
+                    // A definition frame keeps its own keyword (`«part def»`, `«interface def»`).
+                    crate::sysml_node::notation_keyword(
+                        field(element, "metaclass").as_str().unwrap_or_default(),
+                    )
+                    .unwrap_or("part")
+                    .to_string()
                 } else { "part".to_string() },
                 "notationRole": notation_role,
                 "typeName": type_name(element),
@@ -3033,6 +2990,66 @@ fn prepare_typed_action_flow(
     }))
 }
 
+fn prepare_element_table(
+    name: &str,
+    table: diagram_product::wire::ElementTable,
+    references: &[Value],
+    navigation: &NavigationFn<'_>,
+) -> Result<Value, String> {
+    use diagram_product::wire::ElementTableColumn;
+    // An identifier column no row fills only takes width: a model without short names shows none.
+    let unused = |index: usize| {
+        table
+            .rows
+            .iter()
+            .all(|row| row.cells.get(index).is_none_or(Option::is_none))
+    };
+    let columns = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(index, column)| {
+            !matches!(column, ElementTableColumn::Identifier) || !unused(*index)
+        })
+        .map(|(index, column)| {
+            let label = match column {
+                ElementTableColumn::Identifier => "Identifier",
+                ElementTableColumn::Name => "Name",
+                ElementTableColumn::Documentation => "Documentation",
+                ElementTableColumn::View { name, .. } => name,
+            };
+            json!({ "key": format!("c:{index}"), "label": label })
+        })
+        .collect::<Vec<_>>();
+    let mut nodes = Vec::new();
+    let mut cells = Vec::new();
+    for (index, row) in table.rows.into_iter().enumerate() {
+        if row.cells.len() != table.columns.len() {
+            return Err("element table row has a mismatched column count".to_owned());
+        }
+        let reference = references
+            .get(row.reference)
+            .ok_or_else(|| "element table row has an invalid reference".to_owned())?;
+        let source = navigation(&json!(row.source));
+        let id = format!("table:{index}");
+        nodes.push(json!({
+            "id": id, "label": row.cells.get(1).and_then(Option::as_deref).unwrap_or_default(),
+            "kind": "Element", "uri": field(&source, "uri"), "range": field(&source, "range"),
+            "attributes": { "semanticReference": reference },
+        }));
+        let mut cell = Map::new();
+        cell.insert("id".to_owned(), json!(id));
+        for (index, value) in row.cells.into_iter().enumerate() {
+            cell.insert(format!("c:{index}"), json!(value));
+        }
+        cells.push(cell);
+    }
+    Ok(json!({
+        "title": name, "view": "grid-view", "nodes": nodes, "edges": [],
+        "meta": { "elementTable": true, "columns": columns, "cells": cells, "provisional": false },
+    }))
+}
+
 fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>> {
     if field(input, "schemaVersion").as_u64() != Some(u64::from(diagram_product::SCHEMA_VERSION)) {
         if input.get("selectedView").is_some() && input.get("projection").is_some() {
@@ -3053,7 +3070,33 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
     if field(projection, "kind").as_str() != Some(selected_kind) {
         return None;
     }
+    if let Some(rendering) = input.get("rendering") {
+        let error = match field(rendering, "status").as_str() {
+            Some("supported") => None,
+            Some("unsupported") => Some(format!(
+                "Rendering {} is unsupported for {selected_kind}.",
+                field(rendering, "kind")
+                    .as_str()
+                    .unwrap_or("selected by the view"),
+            )),
+            Some("unresolved") => Some("The view rendering could not be resolved.".to_owned()),
+            Some("ambiguous") => Some("The view rendering is ambiguous.".to_owned()),
+            _ => Some("The view rendering has an invalid status.".to_owned()),
+        };
+        if let Some(error) = error {
+            return Some(Err(error));
+        }
+    }
     let selected_name = selected.get("name")?.as_str()?;
+    let rendering_kind = field(field(input, "rendering"), "kind").as_str();
+    if rendering_kind == Some("textual-notation") {
+        return Some(input.get("textualNotation").and_then(Value::as_str)
+            .ok_or_else(|| "the projected textual notation is missing".to_owned())
+            .map(|text| json!({
+                "title": selected_name, "view": "textual-notation", "nodes": [], "edges": [],
+                "meta": { "text": text, "projectionLimitations": field(field(input, "completeness"), "reasons") },
+            })));
+    }
     let projection_nodes = projection.get("nodes")?.as_array()?;
     let projection_edges = projection.get("edges")?.as_array()?;
     let navigation: NavigationFn<'_> = Box::new(move |index: &Value| {
@@ -3080,6 +3123,15 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
             },
         })
     });
+    if field(field(input, "rendering"), "kind").as_str() == Some("element-table") {
+        return Some(
+            serde_json::from_value(field(input, "elementTable").clone())
+                .map_err(|error| format!("invalid element table: {error}"))
+                .and_then(|table| {
+                    prepare_element_table(selected_name, table, &references, &navigation)
+                }),
+        );
+    }
     if selected_kind == "action-flow-view" {
         return Some(prepare_typed_action_flow(
             selected_name,
@@ -3211,6 +3263,8 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
                     "range": field(&source, "range"),
                     "attributes": {
                         "semanticSceneId": field(vertex, "id"),
+                        // The product node a state vertex draws; none for a pseudostate.
+                        "productNode": node_of(vertex),
                         "containerId": container_of(vertex),
                         "entry": subaction(vertex, "entry"),
                         "do": subaction(vertex, "do"),
@@ -3295,18 +3349,44 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
             },
         })));
     }
-    if selected_kind == "interconnection-view" {
+    if selected_kind == "interconnection-view" || rendering_kind == Some("interconnection-diagram")
+    {
+        let metadata = if selected_kind == "interconnection-view" {
+            field(projection, "metadata")
+        } else {
+            field(input, "interconnectionMetadata")
+        };
+        if !metadata.is_object() {
+            return Some(Err(
+                "the projected interconnection metadata is missing".to_owned()
+            ));
+        }
         return Some(Ok(prepare_interconnection_from_typed_projection(
             selected_name,
             projection_nodes,
             projection_edges,
             field(projection, "exposedRoots"),
-            field(projection, "metadata"),
+            metadata,
             &references,
             as_array(field(projection, "relationships")),
             &navigation,
         )));
     }
+    let case_parameters: HashMap<_, _> = projection_edges
+        .iter()
+        .filter_map(|edge| {
+            use crate::edge_kind::{CASE_ACTOR, CASE_SUBJECT};
+            let role = field(edge, "kind").as_str()?;
+            matches!(role, CASE_ACTOR | CASE_SUBJECT)
+                .then_some((field(edge, "source").as_u64()?, role))
+        })
+        .collect();
+    // The nodes a non-composite membership edge points at: a usage drawn as a reference.
+    let noncomposite_targets: HashSet<u64> = projection_edges
+        .iter()
+        .filter(|edge| field(edge, "kind").as_str() == Some("noncomposite-membership"))
+        .filter_map(|edge| field(edge, "target").as_u64())
+        .collect();
     let mut nodes: Vec<Value> = projection_nodes
         .iter()
         .enumerate()
@@ -3337,16 +3417,13 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
             // composite) and of a kind that is composite unless declared `ref`. Ports,
             // attributes, directed features and `perform`/`exhibit`/`include` usages are
             // referential by their kind, so they carry no `ref` keyword (SysML 8.2.3).
-            let reference_membership = projection_edges.iter().any(|edge| {
-                field(edge, "kind").as_str() == Some("noncomposite-membership")
-                    && field(edge, "target").as_u64() == Some(index as u64)
-            });
+            let reference_membership = noncomposite_targets.contains(&(index as u64));
             let authored_reference = reference_membership
                 && field(element, "direction").is_null()
                 && composite_unless_ref(&as_string(field(element, "metaclass"), ""));
             json!({
                 "id": format!("n:{index}"),
-                "label": as_string(field(element, "name"), ""),
+                "label": as_string(first_present([field(element, "name"), field(element, "requiredConstraintText")]), ""),
                 "kind": as_string(field(element, "metaclass"), "Unrecognized"),
                 "uri": field(&source, "uri"),
                 "range": field(&source, "range"),
@@ -3356,6 +3433,8 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
                     "owner": field(element, "owner"),
                     "typingStatus": field(typing, "status"),
                     "typedByName": typed_by_name,
+                    "requiredConstraint": field(element, "requiredConstraintText").is_string(),
+                    "objective": field(element, "objective"),
                     "multiplicity": field(element, "multiplicity"),
                     // A port's aggregate flow direction supplies IBD arrows, not an
                     // authored `in`/`out` prefix on the port itself. Directed members
@@ -3374,6 +3453,13 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
             })
         })
         .collect();
+    // An edge naming no node is a malformed product: it marks nothing rather than aborting the
+    // render, as other node lookups here do.
+    for (index, role) in case_parameters {
+        if let Some(node) = nodes.get_mut(index as usize) {
+            node["attributes"]["caseParameter"] = json!(role);
+        }
+    }
     for (owner_index, raw) in projection_nodes.iter().enumerate() {
         let compartments: Vec<Value> = as_array(field(raw, "compartments"))
             .iter()
@@ -3407,9 +3493,33 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
         attributes.insert("typedCompartments".into(), Value::Array(compartments));
         nodes[owner_index]["attributes"] = Value::Object(attributes);
     }
+    let tree = rendering_kind == Some("tree-diagram");
+    // A tree draws decomposition only. A relationship edge it leaves out would have hidden the
+    // node of the relationship itself (a satisfy or connection usage); without the edge that node
+    // would reappear as a loose box, so it goes too, with every edge that touches it.
+    let tree_relationship_nodes: HashSet<String> = if tree {
+        projection_edges
+            .iter()
+            .filter(|edge| {
+                !matches!(
+                    field(edge, "kind").as_str(),
+                    Some("containment" | "noncomposite-membership")
+                )
+            })
+            .filter_map(|edge| {
+                let origin = field(edge, "origin").as_u64()?;
+                let endpoint = |name| field(edge, name).as_u64();
+                (Some(origin) != endpoint("source") && Some(origin) != endpoint("target"))
+                    .then(|| format!("n:{origin}"))
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let edges: Vec<Value> = projection_edges
         .iter()
         .enumerate()
+        .filter(|(_, edge)| !tree || matches!(field(edge, "kind").as_str(), Some("containment" | "noncomposite-membership")))
         .map(|(index, edge)| {
             let origin = field(edge, "origin").as_u64().map(|i| format!("n:{i}"));
             json!({
@@ -3417,7 +3527,7 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
                 "source": format!("n:{}", as_string(field(edge, "source"), "")),
                 "target": format!("n:{}", as_string(field(edge, "target"), "")),
                 "label": "",
-                "edgeKind": normalize_edge_kind(&as_string(field(edge, "kind"), "relationship")),
+                "edgeKind": if tree { "decomposition".to_owned() } else { normalize_edge_kind(&as_string(field(edge, "kind"), "relationship")) },
                 "attributes": {
                     "typedProjection": true,
                     "originNodeId": origin,
@@ -3459,9 +3569,23 @@ fn prepare_typed_diagram_product(input: &Value) -> Option<Result<Value, String>>
             .collect::<Vec<_>>(),
         "viewMetadata": metadata,
         "projectionLimitations": field(field(input, "completeness"), "reasons"),
+        // Which end of a matrix's relationships its rows hold: `source` or `target`.
+        "matrixRowEnd": field(field(field(input, "rendering"), "matrix"), "rows"),
     });
     if let Some(sequence_diagram) = sequence_diagram {
         meta["sequenceDiagram"] = sequence_diagram;
+    }
+    let mut edges = edges;
+    if tree {
+        meta["treeDiagram"] = json!(true);
+        nodes.retain(|node| !tree_relationship_nodes.contains(&as_string(field(node, "id"), "")));
+        edges.retain(|edge| {
+            !tree_relationship_nodes.contains(&as_string(field(edge, "source"), ""))
+                && !tree_relationship_nodes.contains(&as_string(field(edge, "target"), ""))
+        });
+        for node in &mut nodes {
+            node["attributes"]["typedCompartments"] = json!([]);
+        }
     }
     let mut prepared = json!({
         "title": selected_name,
@@ -3544,21 +3668,6 @@ mod tests {
         assert_eq!(directions, ["in", "out"]);
         let local = nodes.iter().find(|node| node["label"] == "local").unwrap();
         assert_eq!(local["attributes"]["direction"], "out");
-    }
-
-    #[test]
-    fn package_container_groups_keep_encounter_order() {
-        let groups = build_general_package_container_groups(&[
-            json!({ "id": "B::one", "attributes": {} }),
-            json!({ "id": "A::two", "attributes": {} }),
-        ]);
-        assert_eq!(
-            groups
-                .iter()
-                .map(|group| as_string(field(group, "name"), ""))
-                .collect::<Vec<_>>(),
-            vec!["B".to_string(), "A".to_string()]
-        );
     }
 
     #[test]

@@ -21,8 +21,8 @@ use crate::evaluate::classify::{
 };
 use crate::evaluate::fold::literal_expression_value;
 pub(crate) use crate::expression::{
-    ContextualExpressionResult, ContextualExpressionRow, RawExpressionNode, RawExpressionNodeKind,
-    ResolvedExpressionRow,
+    ContextualExpressionResult, ContextualExpressionRow, ContextualTree, ContextualTreeRef,
+    RawExpressionNode, RawExpressionNodeKind, ResolvedExpressionRow,
 };
 use crate::expression::{
     ExpressionNode, ExpressionNodeKind, ExpressionOperator, ExpressionOutcome, PublishedExpression,
@@ -38,7 +38,8 @@ use crate::model::DeclarationId;
 use crate::model::DocumentIdx;
 use crate::model::ReferenceKind;
 use crate::model::SymbolPathId;
-use crate::resolve::names::EffectiveScopeIndex;
+use crate::pipeline::schedule::BuildSchedule;
+use crate::resolve::names::EffectiveScopes;
 use crate::resolve::results::{ResolutionError, ResolutionResults, ResolutionStatus};
 use crate::OccurrenceRole;
 use crate::QueryAnswer;
@@ -74,8 +75,86 @@ pub(crate) struct ResolvedExpressionIndex {
     /// ([`crate::lower::storage::SemanticModelStorage::result_expression_of`]): the owner's
     /// expression body is that element's row.
     bodies: Box<[Option<DeclarationId>]>,
-    pub(crate) contextual:
-        std::collections::BTreeMap<(DeclarationId, DeclarationId), ContextualExpressionRow>,
+    pub(crate) contextual: ContextualExpressionRows,
+}
+
+pub(crate) type ContextualEntry = ((DeclarationId, DeclarationId), ContextualExpressionRow);
+
+/// Contextual expression rows keyed by `(context, element)`, stored as one exactly sized,
+/// key-sorted chunk per context.
+#[derive(Debug, Default)]
+pub(crate) struct ContextualExpressionRows {
+    chunks: Box<[Box<[ContextualEntry]>]>,
+}
+
+impl ContextualExpressionRows {
+    /// One key-sorted chunk per context, in ascending context order.
+    pub(crate) fn chunks_mut(&mut self) -> &mut [Box<[ContextualEntry]>] {
+        &mut self.chunks
+    }
+
+    /// Every row, in the same `(context, element)` order as [`Self::iter`].
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut ContextualExpressionRow> {
+        self.chunks
+            .iter_mut()
+            .flat_map(|chunk| chunk.iter_mut())
+            .map(|(_, row)| row)
+    }
+
+    fn chunk(&self, context: DeclarationId) -> Option<usize> {
+        self.chunks
+            .binary_search_by_key(&context, |chunk| chunk[0].0 .0)
+            .ok()
+    }
+
+    pub(crate) fn get(
+        &self,
+        key: &(DeclarationId, DeclarationId),
+    ) -> Option<&ContextualExpressionRow> {
+        let chunk = &self.chunks[self.chunk(key.0)?];
+        let index = chunk.binary_search_by_key(key, |(key, _)| *key).ok()?;
+        Some(&chunk[index].1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_mut(
+        &mut self,
+        key: &(DeclarationId, DeclarationId),
+    ) -> Option<&mut ContextualExpressionRow> {
+        let chunk = self.chunk(key.0)?;
+        let chunk = &mut self.chunks[chunk];
+        let index = chunk.binary_search_by_key(key, |(key, _)| *key).ok()?;
+        Some(&mut chunk[index].1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &(DeclarationId, DeclarationId)> {
+        self.iter().map(|(key, _)| key)
+    }
+
+    pub(crate) fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&(DeclarationId, DeclarationId), &ContextualExpressionRow)> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter())
+            .map(|(key, row)| (key, row))
+    }
+
+    pub(crate) fn range(
+        &self,
+        range: std::ops::RangeInclusive<(DeclarationId, DeclarationId)>,
+    ) -> impl Iterator<Item = (&(DeclarationId, DeclarationId), &ContextualExpressionRow)> {
+        let (start, end) = range.into_inner();
+        let first = self.chunks.partition_point(|chunk| chunk[0].0 .0 < start.0);
+        self.chunks[first..]
+            .iter()
+            .take_while(move |chunk| chunk[0].0 .0 <= end.0)
+            .flat_map(|chunk| chunk.iter())
+            .skip_while(move |(key, _)| *key < start)
+            .take_while(move |(key, _)| *key <= end)
+            .map(|(key, row)| (key, row))
+    }
 }
 
 /// The settled facts this index reads, borrowed from the phase products that own them.
@@ -84,14 +163,17 @@ pub(crate) struct ResolvedExpressionInputs<'a> {
     pub(crate) sources: &'a ParsedSources,
     pub(crate) resolution: &'a ResolutionResults,
     pub(crate) types: &'a TypeIndex,
-    pub(crate) scopes: &'a EffectiveScopeIndex,
+    pub(crate) scopes: EffectiveScopes<'a>,
     pub(crate) direct_names: &'a crate::resolve::names::NameIndex,
     pub(crate) effective_imports: &'a crate::resolve::names::NameIndex,
 }
 
 impl ResolvedExpressionIndex {
     /// Classifies every authored constraint / calc / value expression into its resolved tree.
-    pub(crate) fn build(inputs: &ResolvedExpressionInputs<'_>) -> Result<Self, ResolutionError> {
+    pub(crate) fn build(
+        inputs: &ResolvedExpressionInputs<'_>,
+        schedule: BuildSchedule,
+    ) -> Result<Self, ResolutionError> {
         let count = inputs.storage.declarations.len();
         let mut rows: Vec<Option<ResolvedExpressionRow>> =
             std::iter::repeat_with(|| None).take(count).collect();
@@ -219,17 +301,21 @@ impl ResolvedExpressionIndex {
                 }
             }
         }
-        let mut contextual = std::collections::BTreeMap::new();
-        for context_index in 0..count {
+        let settled_ambiguous = &inputs.resolution.ambiguous_candidates[..];
+        let contexts = schedule.map_init(
+            0..count,
+            || (Vec::new(), settled_ambiguous.to_vec(), Vec::new()),
+            |(contextual, ambiguous_candidates, members), context_index| {
             let context =
                 DeclarationId::from_index(context_index).map_err(|_| ResolutionError::Capacity)?;
-            let members = inputs.scopes.members(Some(context));
-            if !members
-                .iter()
-                .any(|member| expression_elements[member.index()])
+            if !inputs
+                .scopes
+                .any_member(Some(context), |member| expression_elements[member.index()])
             {
-                continue;
+                return Ok(None);
             }
+            inputs.scopes.members_into(Some(context), members);
+            let members = &members[..];
             let substitutions = effective_substitutions(inputs.types, members, &relevant);
             for (&element, effective) in &substitutions {
                 let effective = effective.as_slice();
@@ -237,17 +323,16 @@ impl ResolvedExpressionIndex {
                     continue;
                 }
                 if effective.len() != 1 {
-                    contextual.insert(
+                    contextual.push((
                         (context, element),
-                        ContextualExpressionRow {
-                            evaluation: crate::EvaluationState::NotRun,
-                            authored: element,
-                            effective: element,
-                            result: ContextualExpressionResult::Ambiguous(
+                        ContextualExpressionRow::unsettled(
+                            element,
+                            element,
+                            ContextualExpressionResult::Ambiguous(
                                 effective.to_vec().into_boxed_slice(),
                             ),
-                        },
-                    );
+                        ),
+                    ));
                     continue;
                 }
                 let effective = effective[0];
@@ -281,17 +366,16 @@ impl ResolvedExpressionIndex {
                     continue;
                 }
                 if origins.len() != 1 {
-                    contextual.insert(
+                    contextual.push((
                         (context, element),
-                        ContextualExpressionRow {
-                            evaluation: crate::EvaluationState::NotRun,
-                            authored: element,
+                        ContextualExpressionRow::unsettled(
+                            element,
                             effective,
-                            result: ContextualExpressionResult::Ambiguous(
+                            ContextualExpressionResult::Ambiguous(
                                 origins.into_boxed_slice(),
                             ),
-                        },
-                    );
+                        ),
+                    ));
                     continue;
                 }
                 let origin = origins[0];
@@ -311,11 +395,11 @@ impl ResolvedExpressionIndex {
                 {
                     continue;
                 }
-                let mut row = body(origin).ok_or(ResolutionError::InvalidStorage)?.clone();
+                let base = body(origin).ok_or(ResolutionError::InvalidStorage)?;
                 let mut ambiguous = Vec::new();
                 let mut unresolved = false;
                 let mut replacements = Vec::new();
-                for (node_index, node) in row.nodes.iter().enumerate() {
+                for (node_index, node) in base.nodes.iter().enumerate() {
                     let RawExpressionNodeKind::FeatureReference {
                         target: original_target,
                         reference,
@@ -338,8 +422,7 @@ impl ResolvedExpressionIndex {
                             contextual_reference.source = context;
                             let mut candidates = Vec::new();
                             let mut next_candidates = Vec::new();
-                            let mut ambiguous_candidates =
-                                inputs.resolution.ambiguous_candidates.to_vec();
+                            ambiguous_candidates.truncate(settled_ambiguous.len());
                             let mut work = crate::resolve::results::ResolutionWork::default();
                             let status = crate::resolve::resolve_member_access_reference(
                                 &inputs.storage.declarations,
@@ -355,7 +438,7 @@ impl ResolvedExpressionIndex {
                                     memberships: None,
                                 },
                                 crate::resolve::ResolutionScratch {
-                                    ambiguous_candidates: &mut ambiguous_candidates,
+                                    ambiguous_candidates,
                                     candidates: &mut candidates,
                                     next_candidates: &mut next_candidates,
                                     work: &mut work,
@@ -408,39 +491,46 @@ impl ResolvedExpressionIndex {
                         replacements.push((node_index, Some(*target)));
                     }
                 }
-                if !replacements.is_empty() {
-                    let nodes = std::sync::Arc::make_mut(&mut row.nodes);
-                    for (index, replacement) in replacements {
-                        if let RawExpressionNodeKind::FeatureReference { target, .. } =
-                            &mut nodes[index].kind
-                        {
-                            *target = replacement;
-                        }
-                    }
-                }
                 ambiguous.sort_unstable();
                 ambiguous.dedup();
-                contextual.insert(
+                let result = if unresolved {
+                    ContextualExpressionResult::Unresolved
+                } else if ambiguous.is_empty() {
+                    ContextualExpressionResult::Resolved(if replacements.is_empty() {
+                        ContextualTree::Authored
+                    } else {
+                        let mut row = base.clone();
+                        let nodes = std::sync::Arc::make_mut(&mut row.nodes);
+                        for (index, replacement) in replacements {
+                            if let RawExpressionNodeKind::FeatureReference {
+                                target, ..
+                            } = &mut nodes[index].kind
+                            {
+                                *target = replacement;
+                            }
+                        }
+                        ContextualTree::Rebound(Box::new(row))
+                    })
+                } else {
+                    ContextualExpressionResult::Ambiguous(ambiguous.into_boxed_slice())
+                };
+                contextual.push((
                     (context, element),
-                    ContextualExpressionRow {
-                        evaluation: crate::EvaluationState::NotRun,
-                        authored: origin,
-                        effective,
-                        result: if unresolved {
-                            ContextualExpressionResult::Unresolved
-                        } else if ambiguous.is_empty() {
-                            ContextualExpressionResult::Resolved(row)
-                        } else {
-                            ContextualExpressionResult::Ambiguous(ambiguous.into_boxed_slice())
-                        },
-                    },
-                );
+                    ContextualExpressionRow::unsettled(origin, effective, result),
+                ));
             }
+            Ok((!contextual.is_empty()).then(|| contextual.drain(..).collect::<Box<[_]>>()))
+        });
+        let mut chunks = Vec::new();
+        for chunk in contexts {
+            chunks.extend(chunk?);
         }
         Ok(Self {
             rows: rows.into_boxed_slice(),
             bodies,
-            contextual,
+            contextual: ContextualExpressionRows {
+                chunks: chunks.into_boxed_slice(),
+            },
         })
     }
 
@@ -453,9 +543,75 @@ impl ResolvedExpressionIndex {
     /// The expression body of `declaration`: its own row, or for a Function or Expression the
     /// row of its result expression.
     pub(crate) fn body(&self, declaration: DeclarationId) -> Option<&ResolvedExpressionRow> {
-        self.row(declaration)
-            .or_else(|| self.row(self.bodies.get(declaration.index()).copied().flatten()?))
+        body_row(&self.rows, &self.bodies, declaration)
     }
+
+    /// The resolved tree of a contextual row authored by `authored`. `None` only when a
+    /// [`ContextualTree::Authored`] or [`ContextualTree::Retyped`] row names an element without a
+    /// body (a broken storage invariant).
+    pub(crate) fn contextual_tree<'a>(
+        &'a self,
+        authored: DeclarationId,
+        tree: &'a ContextualTree,
+    ) -> Option<ContextualTreeRef<'a>> {
+        let (row, result_typing) = match tree {
+            ContextualTree::Authored => {
+                let row = self.body(authored)?;
+                (row, &row.result_typing)
+            }
+            ContextualTree::Retyped(typing) => (self.body(authored)?, typing),
+            ContextualTree::Rebound(row) => (&**row, &row.result_typing),
+        };
+        Some(ContextualTreeRef {
+            result_typing,
+            outcome: row.outcome,
+            document: row.document,
+            nodes: &row.nodes,
+            root: row.root,
+        })
+    }
+
+    /// Stores each resolved contextual row's settled typing, in [`ContextualExpressionRows::iter`]
+    /// order, after every body row's typing is settled.
+    pub(crate) fn settle_contextual_typing(
+        &mut self,
+        typings: Vec<Option<crate::index::expression_typing::RawResultTyping>>,
+    ) {
+        let Self {
+            rows,
+            bodies,
+            contextual,
+        } = self;
+        for (value, typing) in contextual.values_mut().zip(typings) {
+            let (ContextualExpressionResult::Resolved(tree), Some(typing)) =
+                (&mut value.result, typing)
+            else {
+                continue;
+            };
+            match tree {
+                ContextualTree::Rebound(row) => row.result_typing = typing,
+                ContextualTree::Authored | ContextualTree::Retyped(_) => {
+                    let Some(base) = body_row(rows, bodies, value.authored) else {
+                        continue;
+                    };
+                    *tree = if base.result_typing == typing {
+                        ContextualTree::Authored
+                    } else {
+                        ContextualTree::Retyped(typing)
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn body_row<'a>(
+    rows: &'a [Option<ResolvedExpressionRow>],
+    bodies: &[Option<DeclarationId>],
+    declaration: DeclarationId,
+) -> Option<&'a ResolvedExpressionRow> {
+    let row = |declaration: DeclarationId| rows.get(declaration.index()).and_then(Option::as_ref);
+    row(declaration).or_else(|| row(bodies.get(declaration.index()).copied().flatten()?))
 }
 
 /// Identity-based effective substitutions: only canonical feature-specialization edges can
@@ -660,7 +816,11 @@ impl TreeBuilder<'_> {
     }
     fn push(&mut self, kind: RawExpressionNodeKind, span: Span) -> u32 {
         let index = self.nodes.len() as u32;
-        self.nodes.push(RawExpressionNode { kind, span });
+        self.nodes.push(RawExpressionNode {
+            kind,
+            span,
+            operator_span: None,
+        });
         index
     }
 
@@ -785,13 +945,17 @@ impl TreeBuilder<'_> {
             {
                 let left_node = self.walk(&left.value, left.span)?;
                 let right_node = self.walk(&right.value, right.span)?;
-                Some(self.push(
+                let operator = binary_operator(op)?;
+                let index = self.push(
                     RawExpressionNodeKind::Operator {
-                        operator: binary_operator(op)?,
+                        operator,
                         operands: Box::from([left_node, right_node]),
                     },
                     left.span.covering(&right.span),
-                ))
+                );
+                self.nodes[index as usize].operator_span =
+                    binary_operator_span(self.parsed, left.span, right.span, operator);
+                Some(index)
             }
             // `select`'s selector is an operand leaf; its base is walked first, matching the
             // classifier. The pair is an unsupported shape here (a `select` is not yet a node
@@ -919,6 +1083,30 @@ fn binary_operator(op: &BinaryOperator) -> Option<ExpressionOperator> {
     })
 }
 
+/// Source location only. The AST already owns the identity of the operator.
+fn binary_operator_span(
+    parsed: Option<&ParsedDocument>,
+    left: Span,
+    right: Span,
+    operator: ExpressionOperator,
+) -> Option<Span> {
+    let start = left.offset.checked_add(left.len)?;
+    let between = parsed?.source.slice(&Span {
+        offset: start,
+        len: right.offset.checked_sub(start)?,
+        ..left
+    })?;
+    let token = between.trim();
+    if token != operator.as_str() {
+        return None;
+    }
+    Some(Span {
+        offset: start + between.len() - between.trim_start().len(),
+        len: token.len(),
+        ..left
+    })
+}
+
 fn unary_operator(op: &UnaryOperator) -> ExpressionOperator {
     match op {
         UnaryOperator::Not => ExpressionOperator::Not,
@@ -967,7 +1155,13 @@ impl<D> SemanticModel<D> {
             return self.query_outcome(QueryAnswer::Unresolved);
         };
         let row = match &contextual.result {
-            ContextualExpressionResult::Resolved(row) => row,
+            ContextualExpressionResult::Resolved(tree) => match self
+                .resolved_expressions
+                .contextual_tree(contextual.authored, tree)
+            {
+                Some(row) => row,
+                None => return self.query_outcome(QueryAnswer::Unresolved),
+            },
             ContextualExpressionResult::Unresolved => {
                 return self.query_outcome(QueryAnswer::Unresolved)
             }
@@ -994,14 +1188,18 @@ impl<D> SemanticModel<D> {
         let Some(effective_element) = self.symbol_id(contextual.effective) else {
             return self.query_outcome(QueryAnswer::Unresolved);
         };
-        let Some(result_typing) = self.project_result_typing(&row.result_typing) else {
+        let Some(result_typing) = self.project_result_typing(row.result_typing) else {
+            return self.query_outcome(QueryAnswer::Unresolved);
+        };
+        let Some(unbound_inputs) = self.project_unbound_inputs(contextual) else {
             return self.query_outcome(QueryAnswer::Unresolved);
         };
         self.resolved_outcome(ContextualExpressionOutcome::Resolved(
             PublishedContextualExpression {
                 context,
                 authored_element,
-                evaluation: contextual.evaluation.clone(),
+                evaluation: contextual.evaluation().clone(),
+                unbound_inputs,
                 expression: PublishedExpression {
                     element: effective_element,
                     outcome: row.outcome,
@@ -1011,6 +1209,22 @@ impl<D> SemanticModel<D> {
                 },
             },
         ))
+    }
+
+    pub(crate) fn project_unbound_inputs(
+        &self,
+        contextual: &ContextualExpressionRow,
+    ) -> Option<Box<[crate::PublishedUnboundInput]>> {
+        contextual
+            .unbound_inputs()
+            .iter()
+            .map(|input| {
+                Some(crate::PublishedUnboundInput {
+                    authored: crate::TextId::from_index(input.authored.index())?,
+                    feature: self.symbol_id(input.feature)?,
+                })
+            })
+            .collect()
     }
 
     /// The resolved structure of one element's authored constraint / calc / value expression.
@@ -1153,5 +1367,86 @@ impl<D> SemanticModel<D> {
             },
         };
         Some(ExpressionNode { kind, location })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(keys: &[&[(u32, u32)]]) -> ContextualExpressionRows {
+        ContextualExpressionRows {
+            chunks: keys
+                .iter()
+                .map(|chunk| {
+                    chunk
+                        .iter()
+                        .map(|&(context, element)| {
+                            (
+                                (DeclarationId(context), DeclarationId(element)),
+                                ContextualExpressionRow::unsettled(
+                                    DeclarationId(element),
+                                    DeclarationId(element),
+                                    ContextualExpressionResult::Unresolved,
+                                ),
+                            )
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+
+    fn context_range(rows: &ContextualExpressionRows, context: u32) -> Vec<(u32, u32)> {
+        rows.range(
+            (DeclarationId(context), DeclarationId(0))
+                ..=(DeclarationId(context), DeclarationId(u32::MAX)),
+        )
+        .map(|((context, element), _)| (context.0, element.0))
+        .collect()
+    }
+
+    #[test]
+    fn contextual_rows_lookup_by_context_and_element() {
+        let mut rows = rows(&[&[(1, 4), (1, 9)], &[(3, 2)], &[(7, 1), (7, 5), (7, 8)]]);
+        assert_eq!(context_range(&rows, 1), [(1, 4), (1, 9)]);
+        assert_eq!(context_range(&rows, 7), [(7, 1), (7, 5), (7, 8)]);
+        assert!(context_range(&rows, 0).is_empty());
+        assert!(context_range(&rows, 2).is_empty());
+        assert!(context_range(&rows, 8).is_empty());
+        assert_eq!(
+            rows.range((DeclarationId(1), DeclarationId(5))..=(DeclarationId(7), DeclarationId(5)))
+                .map(|((context, element), _)| (context.0, element.0))
+                .collect::<Vec<_>>(),
+            [(1, 9), (3, 2), (7, 1), (7, 5)]
+        );
+        assert_eq!(
+            rows.keys()
+                .map(|(context, element)| (context.0, element.0))
+                .collect::<Vec<_>>(),
+            [(1, 4), (1, 9), (3, 2), (7, 1), (7, 5), (7, 8)]
+        );
+        assert_eq!(
+            rows.get(&(DeclarationId(7), DeclarationId(5)))
+                .map(|row| row.authored),
+            Some(DeclarationId(5))
+        );
+        assert!(rows.get(&(DeclarationId(7), DeclarationId(4))).is_none());
+        assert!(rows.get(&(DeclarationId(2), DeclarationId(4))).is_none());
+        rows.get_mut(&(DeclarationId(3), DeclarationId(2)))
+            .expect("row exists")
+            .settle_evaluation(
+                crate::EvaluationState::NonConstant,
+                Some(DeclarationId(11)),
+                Box::default(),
+            );
+        assert_eq!(
+            rows.get(&(DeclarationId(3), DeclarationId(2)))
+                .and_then(|row| row.resolved_unit()),
+            Some(DeclarationId(11))
+        );
+        assert!(rows
+            .get_mut(&(DeclarationId(9), DeclarationId(2)))
+            .is_none());
     }
 }

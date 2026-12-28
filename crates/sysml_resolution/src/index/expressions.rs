@@ -244,6 +244,19 @@ pub(crate) struct SettledUnit {
     pub(crate) text: NameId,
     pub(crate) span: Span,
     pub(crate) outcome: UnitOutcome,
+    /// The units of a compound token such as `J / K`, when every one of them resolved.
+    ///
+    /// The published outcome of such a token stays `UnsupportedExpression`: no single unit is
+    /// named. Evaluation reads the factors, so arithmetic on the quantity keeps its unit.
+    pub(crate) compound: Option<Box<[CompoundFactor]>>,
+}
+
+/// One unit of a compound unit token, with its exponent and its authored spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompoundFactor {
+    pub(crate) unit: DeclarationId,
+    pub(crate) exponent: i32,
+    pub(crate) text: String,
 }
 
 /// The measurement reference a declaration's type requires of its values.
@@ -414,18 +427,19 @@ pub(crate) struct ExpressionInputs<'a> {
     pub(crate) types: &'a TypeIndex,
 }
 
-impl ExpressionIndex {
-    /// Assembles the settled expression facts of one publication.
-    ///
-    /// `filters` is `None` when resolution did not converge: nothing was evaluated, so no filter
-    /// condition has an outcome to publish. The authored conditions are still in storage; what is
-    /// absent is any claim about what they evaluate to.
-    pub(crate) fn build(
-        model: &ExpressionInputs<'_>,
-        filters: Option<Box<[SettledFilter]>>,
-    ) -> Result<Self, ResolutionError> {
+/// The unit outcomes derived from settled name resolution and type conformance.
+pub(crate) struct SettledUnits {
+    anchors: LibraryAnchors,
+    units: Box<[SettledUnit]>,
+}
+
+impl SettledUnits {
+    pub(crate) fn all_units(&self) -> &[SettledUnit] {
+        &self.units
+    }
+
+    pub(crate) fn build(model: &ExpressionInputs<'_>) -> Result<Self, ResolutionError> {
         let storage = model.storage;
-        let count = storage.declarations.len();
         let anchors = LibraryAnchors::build(storage);
         let catalog = UnitCatalog::build(model, &anchors)?;
 
@@ -440,24 +454,51 @@ impl ExpressionIndex {
         let mut units = storage
             .unit_tokens
             .iter()
-            .map(|token| SettledUnit {
-                declaration: token.declaration,
-                document: token.document,
-                ordinal: token.ordinal,
-                text: token.text,
-                span: token.span,
-                outcome: match token
+            .map(|token| {
+                let reference = token
                     .reference
-                    .and_then(|ordinal| unit_references.get(&(token.declaration, ordinal)))
-                {
-                    Some(id) => {
-                        catalog.settle(model, &anchors, token.text, model.resolution.outcome(*id))
-                    }
+                    .and_then(|ordinal| unit_references.get(&(token.declaration, ordinal)));
+                let outcome = match reference {
+                    Some(id) => catalog.settle(model, &anchors, model.resolution.outcome(*id)),
                     None => catalog.resolve(storage, token.text),
-                },
+                };
+                let compound = (reference.is_none()
+                    && outcome == UnitOutcome::UnsupportedExpression)
+                    .then(|| catalog.resolve_compound(storage, token.text))
+                    .flatten();
+                SettledUnit {
+                    declaration: token.declaration,
+                    document: token.document,
+                    ordinal: token.ordinal,
+                    text: token.text,
+                    span: token.span,
+                    outcome,
+                    compound,
+                }
             })
             .collect::<Vec<_>>();
         units.sort_by_key(|unit| (unit.declaration, unit.ordinal));
+        Ok(Self {
+            anchors,
+            units: units.into_boxed_slice(),
+        })
+    }
+}
+
+impl ExpressionIndex {
+    /// Assembles the settled expression facts of one publication.
+    ///
+    /// `filters` is `None` when resolution did not converge: nothing was evaluated, so no filter
+    /// condition has an outcome to publish. The authored conditions are still in storage; what is
+    /// absent is any claim about what they evaluate to.
+    pub(crate) fn build(
+        model: &ExpressionInputs<'_>,
+        settled_units: SettledUnits,
+        filters: Option<Box<[SettledFilter]>>,
+    ) -> Result<Self, ResolutionError> {
+        let storage = model.storage;
+        let count = storage.declarations.len();
+        let SettledUnits { anchors, units } = settled_units;
         let mut unit_ranges = Vec::with_capacity(count);
         let mut cursor = 0usize;
         for index in 0..count {
@@ -508,7 +549,7 @@ impl ExpressionIndex {
             ranges_for_sorted_owners(count, filters.iter().map(|filter| filter.owner))?;
         Ok(Self {
             anchors,
-            units: units.into_boxed_slice(),
+            units,
             unit_ranges: unit_ranges.into_boxed_slice(),
             required: required.into_boxed_slice(),
             filters: filters.into_boxed_slice(),
@@ -719,7 +760,6 @@ impl UnitCatalog {
         &self,
         model: &ExpressionInputs<'_>,
         anchors: &LibraryAnchors,
-        text: NameId,
         outcome: Option<ResolutionStatus>,
     ) -> UnitOutcome {
         if !self.admitted {
@@ -740,7 +780,17 @@ impl UnitCatalog {
                 None => UnitOutcome::UnknownSymbol,
             },
             Some(ResolutionStatus::Unresolved) => UnitOutcome::Unresolved,
-            _ => self.resolve(model.storage, text),
+            Some(ResolutionStatus::Ambiguous(range)) => {
+                let candidates = model.resolution.ambiguous_candidates(range);
+                if candidates.iter().all(|id| self.dimensions.contains_key(id)) {
+                    UnitOutcome::Ambiguous(candidates.into())
+                } else {
+                    UnitOutcome::Unresolved
+                }
+            }
+            Some(ResolutionStatus::Unsupported | ResolutionStatus::NonConverged) | None => {
+                UnitOutcome::UnsupportedExpression
+            }
         }
     }
 
@@ -779,6 +829,47 @@ impl UnitCatalog {
             }
             _ => UnitOutcome::Ambiguous(candidates.into_boxed_slice()),
         }
+    }
+
+    /// The units of a compound unit token: names joined by `*` and `/`, with integer powers
+    /// (`^` or `**`) and parentheses, as in `J / K` or `m / s ^ 2`.
+    ///
+    /// `None` unless the whole token parses and every name resolves to exactly one unit, so a
+    /// token this cannot read in full keeps its unsupported outcome rather than losing a factor.
+    /// A prefix such as `kilo` is a scale, not a unit, and is not a factor.
+    pub(crate) fn resolve_compound(
+        &self,
+        storage: &SemanticModelStorage,
+        text: NameId,
+    ) -> Option<Box<[CompoundFactor]>> {
+        if !self.admitted {
+            return None;
+        }
+        let authored = storage.symbol(text)?;
+        let tokens = compound_tokens(authored)?;
+        let mut parser = CompoundParser {
+            catalog: self,
+            storage,
+            tokens: &tokens,
+            at: 0,
+        };
+        let factors = parser.expression()?;
+        if parser.at != tokens.len() {
+            return None;
+        }
+        // A single name is the ordinary token, which already resolves on its own.
+        if tokens.len() < 3 {
+            return None;
+        }
+        let mut merged: Vec<CompoundFactor> = Vec::new();
+        for factor in factors {
+            match merged.iter_mut().find(|known| known.unit == factor.unit) {
+                Some(known) => known.exponent += factor.exponent,
+                None => merged.push(factor),
+            }
+        }
+        merged.retain(|factor| factor.exponent != 0);
+        (!merged.is_empty()).then(|| merged.into_boxed_slice())
     }
 
     pub(crate) fn lookup<'a>(
@@ -820,6 +911,167 @@ pub(crate) fn owner_path_matches_suffix(
         cursor = declaration.owner;
     }
     true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompoundToken<'a> {
+    Name(&'a str),
+    Number(i32),
+    Multiply,
+    Divide,
+    Power,
+    Open,
+    Close,
+}
+
+/// Splits a compound unit token into names, numbers and operators, or `None` for anything else.
+fn compound_tokens(text: &str) -> Option<Vec<CompoundToken<'_>>> {
+    let mut tokens = Vec::new();
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &text[at..];
+        let character = rest.chars().next()?;
+        match character {
+            ' ' | '\t' | '\r' | '\n' => at += character.len_utf8(),
+            '*' if rest.starts_with("**") => {
+                tokens.push(CompoundToken::Power);
+                at += 2;
+            }
+            '*' => {
+                tokens.push(CompoundToken::Multiply);
+                at += 1;
+            }
+            '/' => {
+                tokens.push(CompoundToken::Divide);
+                at += 1;
+            }
+            '^' => {
+                tokens.push(CompoundToken::Power);
+                at += 1;
+            }
+            '(' => {
+                tokens.push(CompoundToken::Open);
+                at += 1;
+            }
+            ')' => {
+                tokens.push(CompoundToken::Close);
+                at += 1;
+            }
+            '0'..='9' => {
+                let length = rest.chars().take_while(char::is_ascii_digit).count();
+                tokens.push(CompoundToken::Number(rest[..length].parse().ok()?));
+                at += length;
+            }
+            _ => {
+                // A name, possibly qualified (`SI::m`) or quoted (`'in'`).
+                let mut end = 0;
+                let mut quoted = false;
+                for (offset, c) in rest.char_indices() {
+                    let name_part = c.is_alphanumeric() || c == '_' || c == ':' || c == '\'';
+                    if c == '\'' {
+                        quoted = !quoted;
+                    }
+                    if !(name_part || quoted) {
+                        break;
+                    }
+                    end = offset + c.len_utf8();
+                }
+                if end == 0 || quoted {
+                    return None;
+                }
+                tokens.push(CompoundToken::Name(&rest[..end]));
+                at += end;
+            }
+        }
+    }
+    Some(tokens)
+}
+
+/// `expression := term (('*' | '/') term)*`, `term := factor ('^' ['-'] number)?`,
+/// `factor := name | '(' expression ')'`.
+struct CompoundParser<'a> {
+    catalog: &'a UnitCatalog,
+    storage: &'a SemanticModelStorage,
+    tokens: &'a [CompoundToken<'a>],
+    at: usize,
+}
+
+impl CompoundParser<'_> {
+    fn expression(&mut self) -> Option<Vec<CompoundFactor>> {
+        let mut factors = self.term()?;
+        loop {
+            let divide = match self.tokens.get(self.at) {
+                Some(CompoundToken::Multiply) => false,
+                Some(CompoundToken::Divide) => true,
+                _ => return Some(factors),
+            };
+            self.at += 1;
+            let right = self.term()?;
+            factors.extend(right.into_iter().map(|mut factor| {
+                if divide {
+                    factor.exponent = -factor.exponent;
+                }
+                factor
+            }));
+        }
+    }
+
+    fn term(&mut self) -> Option<Vec<CompoundFactor>> {
+        let mut factors = self.factor()?;
+        if self.tokens.get(self.at) == Some(&CompoundToken::Power) {
+            self.at += 1;
+            // A power is a whole number; `-` is not part of the token set, so a negative power
+            // is written as a quotient.
+            let CompoundToken::Number(power) = self.tokens.get(self.at)?.clone() else {
+                return None;
+            };
+            self.at += 1;
+            for factor in &mut factors {
+                factor.exponent = factor.exponent.checked_mul(power)?;
+            }
+        }
+        Some(factors)
+    }
+
+    fn factor(&mut self) -> Option<Vec<CompoundFactor>> {
+        match self.tokens.get(self.at)?.clone() {
+            CompoundToken::Open => {
+                self.at += 1;
+                let inner = self.expression()?;
+                if self.tokens.get(self.at) != Some(&CompoundToken::Close) {
+                    return None;
+                }
+                self.at += 1;
+                Some(inner)
+            }
+            CompoundToken::Name(name) => {
+                self.at += 1;
+                let segments = unit_symbol_path(name)?;
+                let (last, qualifiers) = segments.split_last()?;
+                let mut candidates = self
+                    .catalog
+                    .lookup(self.storage, last)
+                    .filter(|unit| {
+                        self.storage.declaration(*unit).is_some_and(|declaration| {
+                            owner_path_matches_suffix(self.storage, declaration.owner, qualifiers)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                candidates.sort_unstable();
+                candidates.dedup();
+                let [unit] = candidates.as_slice() else {
+                    return None;
+                };
+                Some(vec![CompoundFactor {
+                    unit: *unit,
+                    exponent: 1,
+                    text: (*last).to_owned(),
+                }])
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Decodes an authored unit token into the name path it spells, or `None` when it spells none.
@@ -1035,9 +1287,16 @@ impl<D> SemanticModel<D> {
             .iter()
             .filter_map(|unit| self.published_unit(unit))
             .collect::<Vec<_>>();
+        let fact = self.evaluation_fact(declaration);
+        let authored_value_range = self.feature_value_record(declaration).and_then(|value| {
+            let document = self.storage.declaration(declaration)?.document;
+            document_range(&self.storage, document, &value.span).ok()
+        });
         Some(ElementEvaluation {
             element: self.symbol_id(declaration)?,
-            state: self.evaluation_for(declaration),
+            state: fact.map_or(EvaluationState::NotApplicable, |fact| fact.state.clone()),
+            resolved_unit: fact.and_then(|fact| self.symbol_id(fact.unit?)),
+            authored_value_range,
             units: units.into_boxed_slice(),
             expected_measurement: self.published_measurement(declaration),
         })

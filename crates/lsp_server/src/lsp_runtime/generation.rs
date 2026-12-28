@@ -19,6 +19,12 @@ const MAX_PLUGIN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREPARED_MODULES: usize = 8;
 const MAX_MODEL_VIEWS: usize = 4;
 
+/// Whether the editor's view catalog lists a default view of each document. Off: a view of a
+/// whole file was rarely useful and crowded the Views list, so a model without views opens on
+/// Create View's suggestions instead. The default views come back as a view of the element at the
+/// cursor (#598); `spec42 diagram --default` still renders them.
+const OFFER_DEFAULT_VIEWS: bool = false;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct GenerateParams {
@@ -96,7 +102,7 @@ pub(crate) struct DiagramParams {
     pub(crate) expanded: Vec<String>,
 }
 
-/// `spec42/diagram`: the schema-12 diagram product of one catalog view, built natively.
+/// `spec42/diagram`: the diagram product of one catalog view, built natively.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiagramResult {
@@ -113,6 +119,21 @@ pub(crate) struct DiagramViewsResult {
     pub(crate) model_digest: String,
     pub(crate) semantic_status: language_service::dto::SemanticResultStatus,
     pub(crate) views: Vec<DiagramViewChoice>,
+    /// Authored views that cannot be drawn, with why.
+    pub(crate) nonstandard_views: Vec<NonstandardViewChoice>,
+}
+
+/// An authored view that no standard view definition types, so no view kind draws it. It is
+/// listed so the editor can say why, rather than leave it out of the picker without a word.
+#[derive(Debug, ts_rs::TS, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NonstandardViewChoice {
+    pub(crate) reference: DiagramReferenceChoice,
+    pub(crate) name: String,
+    pub(crate) namespace: Option<String>,
+    pub(crate) source: DiagramViewSourceChoice,
+    /// The qualified names of the view definitions that type it.
+    pub(crate) definitions: Vec<String>,
 }
 
 #[derive(Debug, ts_rs::TS, Serialize)]
@@ -163,6 +184,8 @@ pub(crate) enum DiagramReferenceChoice {
         ordinal: u32,
         source_domain: String,
     },
+    /// A default view of a workspace document, which the model does not author.
+    DefaultView { document: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -230,11 +253,15 @@ pub(crate) enum DiagramPresentationResult {
     Empty {
         semantic_state_version: String,
         model_digest: String,
+        /// Views the model declares but no standard view definition types, so the editor can say
+        /// why it draws nothing.
+        nonstandard_views: Vec<NonstandardViewChoice>,
     },
     Ready {
         semantic_state_version: String,
         model_digest: String,
         views: Vec<DiagramViewChoice>,
+        nonstandard_views: Vec<NonstandardViewChoice>,
         selected_handle: String,
         selection: Box<DiagramSelection>,
         product_json: String,
@@ -246,15 +273,17 @@ pub(crate) enum DiagramPresentationResult {
 
 pub(crate) fn diagram_presentation_typescript() -> String {
     use ts_rs::TS;
+    let config = ts_rs::Config::new();
     let declarations = [
-        DiagramRangeChoice::decl(),
-        DiagramReferenceChoice::decl(),
-        DiagramViewSourceChoice::decl(),
-        DiagramViewChoice::decl(),
-        DiagramSelection::decl(),
-        KnownDiagramProduct::decl(),
-        DiagramPresentationParams::decl(),
-        DiagramPresentationResult::decl(),
+        DiagramRangeChoice::decl(&config),
+        DiagramReferenceChoice::decl(&config),
+        DiagramViewSourceChoice::decl(&config),
+        DiagramViewChoice::decl(&config),
+        NonstandardViewChoice::decl(&config),
+        DiagramSelection::decl(&config),
+        KnownDiagramProduct::decl(&config),
+        DiagramPresentationParams::decl(&config),
+        DiagramPresentationResult::decl(&config),
     ];
     let mut output =
         String::from("// Generated from the Rust diagram presentation protocol. Do not edit.\n");
@@ -332,6 +361,9 @@ fn diagram_reference(value: DiagramSemanticReference) -> DiagramReferenceChoice 
             ordinal,
             source_domain: diagram_source_domain(source_domain),
         },
+        DiagramSemanticReference::DefaultView { document } => {
+            DiagramReferenceChoice::DefaultView { document }
+        }
     }
 }
 
@@ -433,7 +465,7 @@ impl GeneratorService {
         })
     }
 
-    fn model_for(
+    pub(super) fn model_for(
         &self,
         publication: Arc<PublishedModel>,
     ) -> Result<Arc<GeneratorModelView>, String> {
@@ -495,7 +527,7 @@ impl GeneratorService {
             ));
         }
         let runtime = self.runtime.as_ref().map_err(Clone::clone)?;
-        let digest = format!("sha256:{:x}", Sha256::digest(module_bytes));
+        let digest = format!("sha256:{}", lower_hex(&Sha256::digest(module_bytes)));
         let prepare_started = Instant::now();
         let cached = {
             let cache = self
@@ -636,6 +668,7 @@ impl GeneratorService {
             return Ok(DiagramPresentationResult::Empty {
                 semantic_state_version: version,
                 model_digest: catalog.model_digest,
+                nonstandard_views: catalog.nonstandard_views,
             });
         };
         let selection = DiagramSelection {
@@ -666,6 +699,7 @@ impl GeneratorService {
             semantic_state_version: version,
             model_digest: catalog.model_digest,
             views: catalog.views,
+            nonstandard_views: catalog.nonstandard_views,
             selected_handle,
             selection: Box::new(selection),
             product_json: artifact.product_json,
@@ -683,11 +717,39 @@ impl GeneratorService {
     }
 
     fn diagram_views_for(model: &GeneratorModelView) -> Result<DiagramViewsResult, String> {
-        let views = model
-            .diagram_views()
-            .map_err(|error| error.to_string())?
+        // Authored views first, so a document that authors one opens on it; then the default
+        // views, when the editor offers them beside them.
+        let mut catalog = model.diagram_views().map_err(|error| error.to_string())?;
+        if OFFER_DEFAULT_VIEWS {
+            catalog.extend(
+                model
+                    .default_diagram_views()
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let views = catalog
             .into_iter()
             .map(|view| {
+                // A default view has no element: no owner, and the source its summary spans.
+                if let DiagramSemanticReference::DefaultView { .. } = view.reference {
+                    let range = view.source.range;
+                    return Ok(DiagramViewChoice {
+                        handle: view.handle,
+                        kind: view.kind,
+                        reference: diagram_reference(view.reference),
+                        name: view.name,
+                        namespace: None,
+                        source: DiagramViewSourceChoice {
+                            uri: view.source.uri,
+                            range: DiagramRangeChoice {
+                                start_line: range.start_line,
+                                start_character: range.start_character,
+                                end_line: range.end_line,
+                                end_character: range.end_character,
+                            },
+                        },
+                    });
+                }
                 // Use the canonical owner and declaration span; never split a rendered name
                 // to rediscover namespace ownership in the editor.
                 let detail = model
@@ -711,12 +773,37 @@ impl GeneratorService {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let nonstandard_views = model
+            .nonstandard_diagram_views()
+            // Informational only: a failure here must not stop presenting the drawable views.
+            .unwrap_or_else(|error| {
+                tracing::warn!("views that cannot be drawn are not listed: {error}");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|view| NonstandardViewChoice {
+                reference: diagram_reference(view.reference),
+                name: view.name,
+                namespace: view.namespace,
+                source: DiagramViewSourceChoice {
+                    uri: view.source.uri,
+                    range: DiagramRangeChoice {
+                        start_line: view.source.range.start_line,
+                        start_character: view.source.range.start_character,
+                        end_line: view.source.range.end_line,
+                        end_character: view.source.range.end_character,
+                    },
+                },
+                definitions: view.definitions,
+            })
+            .collect();
         Ok(DiagramViewsResult {
             model_digest: model.model_digest(),
             semantic_status: language_service::dto::SemanticResultStatus::from_publication(
                 model.publication_completeness(),
             ),
             views,
+            nonstandard_views,
         })
     }
 }
@@ -727,6 +814,16 @@ fn evict_one<K: Clone + Eq + std::hash::Hash + Ord, V>(cache: &mut HashMap<K, V>
     if let Some(key) = cache.keys().min().cloned() {
         cache.remove(&key);
     }
+}
+
+/// Lowercase hexadecimal of a digest; sha2 0.11 digests no longer implement `LowerHex`.
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }
 
 #[cfg(test)]
@@ -845,13 +942,18 @@ mod tests {
         let catalog = service
             .diagram_views(Arc::clone(&publication))
             .expect("diagram catalog");
+        // The authored view alone: the editor offers no default views (`OFFER_DEFAULT_VIEWS`).
         let [view] = catalog.views.as_slice() else {
             panic!(
-                "expected one state-transition view, got {}",
+                "expected only the state-transition view, got {}",
                 catalog.views.len()
             );
         };
         assert_eq!(view.kind, DiagramViewKind::StateTransitionView);
+        assert!(!catalog
+            .views
+            .iter()
+            .any(|view| matches!(view.reference, DiagramReferenceChoice::DefaultView { .. })));
 
         let diagram = service
             .diagram(

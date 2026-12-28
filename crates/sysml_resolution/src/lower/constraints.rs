@@ -34,7 +34,7 @@ use sysml_v2_parser::ast::{
     CollectionOperator, CollectionOperatorBody, CollectionOperatorParameterTerminator,
     ConstraintDef, ConstraintDefBody, ConstraintDefBodyElement,
     ConstraintUsage as ParserConstraintUsage, Expression, MembershipKind as ParserMembershipKind,
-    Node, RequireConstraint, SequenceExpressionList,
+    Node, RequireConstraint, SequenceExpressionList, TypeCheckKind,
 };
 
 use crate::lower::facts::ExpressionOperandRole;
@@ -531,7 +531,12 @@ impl SemanticModelBuilder {
                 }
                 Ok(())
             }
-            Expression::Classification { metaclass } => {
+            // `@Type`: the operand-less classification test a filter condition spells.
+            Expression::TypeCheck {
+                kind: TypeCheckKind::At,
+                operand: None,
+                type_name: metaclass,
+            } => {
                 let span = self.documents[document.index()]
                     .parsed
                     .qualified_reference(*metaclass)
@@ -693,6 +698,9 @@ impl SemanticModelBuilder {
         if let ConstraintDefBody::Brace { elements, .. } = body {
             for element in elements {
                 match &element.value {
+                    ConstraintDefBodyElement::Dependency(node) => {
+                        self.lower_dependency(document, Some(declaration), node)?;
+                    }
                     ConstraintDefBodyElement::Error(error) => {
                         self.push_recovery(document, error.span);
                         self.mark_result_expressions_incomplete(declaration)?;
@@ -835,6 +843,12 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.redefines {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
         self.lower_constraint_def_body(document, declaration, &node.value.body)
     }
 
@@ -960,6 +974,28 @@ impl SemanticModelBuilder {
         } else {
             super::facts::DeclaredName::Absent
         };
+        let required_constraint_text = match &node.value.body {
+            ConstraintDefBody::Brace { elements, .. }
+                if !node.value.is_assume
+                    && node.value.has_constraint_keyword
+                    && node.value.name.is_none() =>
+            {
+                let mut expressions = elements.iter().filter_map(|element| match &element.value {
+                    ConstraintDefBodyElement::Expression(expression) => Some(expression.span),
+                    _ => None,
+                });
+                match (expressions.next(), expressions.next()) {
+                    (Some(span), None) => self.documents[document.index()]
+                        .parsed
+                        .source
+                        .as_str()
+                        .get(span.offset..span.offset + span.len)
+                        .map(Into::into),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let declaration = self.push_typed_declaration(
             document,
             Some(owner),
@@ -973,7 +1009,14 @@ impl SemanticModelBuilder {
             // `has_constraint_keyword` selects the authored form (checked above) rather than
             // modifying the declaration; `is_assume` rides the declaration kind, because it is
             // what makes `RequirementConstraintMembership.kind` derivable.
-            DeclarationFacts::none(),
+            DeclarationFacts {
+                rare: crate::lower::facts::RareDeclarationFacts {
+                    required_constraint_text,
+                    ..Default::default()
+                }
+                .into_sparse(),
+                ..DeclarationFacts::none()
+            },
         )?;
         self.push_membership(
             declaration,
@@ -1264,6 +1307,9 @@ impl SemanticModelBuilder {
         element: &Node<CalcDefBodyElement>,
     ) -> Result<(), ConstructionError> {
         match &element.value {
+            CalcDefBodyElement::Dependency(node) => {
+                self.lower_dependency(document, Some(declaration), node)?;
+            }
             CalcDefBodyElement::Error(error) => {
                 self.push_recovery(document, error.span);
                 self.mark_result_expressions_incomplete(declaration)?;
@@ -1367,7 +1413,12 @@ impl SemanticModelBuilder {
                 self.lower_kerml_invariant_member(document, Some(declaration), node)?;
             }
             CalcDefBodyElement::Connector(node) => {
-                self.lower_kerml_connector_member(document, declaration, node)?;
+                self.lower_kerml_connector_member(
+                    document,
+                    declaration,
+                    UnsupportedFamily::CalcDefinitionMember,
+                    node,
+                )?;
             }
             CalcDefBodyElement::Binding(node) => {
                 self.lower_kerml_binding_member(document, declaration, node)?;
@@ -1460,6 +1511,12 @@ impl SemanticModelBuilder {
         if let Some(relationship) = &node.value.subsets {
             self.lower_subsetting_relationship(document, declaration, relationship)?;
         }
+        self.lower_single_target_subsettings(
+            document,
+            declaration,
+            ReferenceKind::References,
+            &node.value.references,
+        )?;
         self.lower_calc_def_body(document, declaration, &node.value.body)
     }
 }

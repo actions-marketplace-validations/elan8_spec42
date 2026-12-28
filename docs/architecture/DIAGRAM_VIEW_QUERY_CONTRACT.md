@@ -15,7 +15,7 @@ authoritative tooling/library IDs may be used when published; unnamed elements u
 source/ownership anchor. Publication-scoped `SymbolId` handles and opaque `SymbolToken` encodings
 never cross into diagram JSON. Every projection repeats its public reference and carries ordered
 elements, relationships, typed view metadata, provenance, and typed incomplete reasons. Ordering
-is semantic-ID order unless a view owns a stronger authored order. Diagram JSON schema version 12
+is semantic-ID order unless a view owns a stronger authored order. Diagram JSON schema version 13
 is the sole renderer product for this contract.
 
 Each projected element carries an opaque `presentationKey`, a domain-separated SHA-256 encoding
@@ -34,6 +34,14 @@ unnamed redefinition displays the name it inherits from its first redefined feat
 not replace the syntax-owned authored identification or its naming provenance. An absent or
 unresolved effective name stays absent; consumers do not reconstruct it from qualified names,
 redefinition edges, source text, or product-local layout keys.
+For an anonymous required constraint in a General View, the optional `requiredConstraintText`
+field carries the authored result expression used for `«require constraint»` notation.
+
+For General Views, the use-case shorthand uses `case-actor`, `case-subject`, and
+`include-use-case` edges. Actor and subject lines start at the parameter and end at the case.
+The query reads the parameter's effective membership role and preserves the node's semantic
+owner. An include arrow joins two projected occurrences using the resolved include relationship
+or the inline include declaration. All endpoints are subject to the view's exposure and filters.
 
 A custom view definition inherits the most specific standard diagram kinds reachable through its
 canonical subclassification closure: `ActionFlowView` and `StateTransitionView` specialize
@@ -107,6 +115,58 @@ metadata relationships, never display names. An unresolved, ambiguous, or unsupp
 excludes that candidate and publishes the corresponding typed filter-incompleteness reason; no
 consumer guesses or independently reevaluates a filter.
 
+The semantic projection selects the view's owned `render` membership when present and
+otherwise resolves the inherited membership. The rendering target is classified by
+feature specialization to the standard-library declarations `Views::asElementTable`,
+`Views::asInterconnectionDiagram`, `Views::asTreeDiagram`, and `Views::asTextualNotation`.
+The original target remains available even when it specializes one of those declarations.
+The selected rendering leaves the view's exposed and filtered content intact.
+
+The optional top-level `rendering` fact selects the presentation. Its absence uses the view kind's
+default notation. A resolved fact records the rendering target as an interned semantic reference,
+the recognized kind, and whether the pairing is supported. A custom rendering with no recognized
+specialization has a null kind. Element tables and textual rendering work on every view kind.
+Pairings outside the supported combinations and ambiguous or unresolved selections produce a typed completeness
+reason and a drawing diagnostic in the viewer or SVG export. The JSON product remains available.
+
+Schema 15 adds `elementTable` for `asElementTable` and its specializations. Each exposed element
+that passes the view's filters gets one row. The original projection retains the view kind and
+its content. Spec42 supplies Identifier (short name) and Name as leading columns and includes
+Documentation when the table contains requirements. A rendering's views that specialize the
+standard `columnView` contribute the remaining columns in semantic membership order. Spec42 applies
+each column view's exposure and filter to the row's members and displays the selected member names.
+A cell without a value is null. Each row retains the exposed element's semantic reference and
+source location.
+
+General and Grid views consume the semantic requirement traceability facts. Satisfaction
+edges point from the satisfying feature to the requirement. Negative claims have kind
+`not-satisfy`. Verification edges point from the enclosing verification case to the
+verified requirement. Derivation edges point from the original requirement to each derived
+requirement. The view's filters apply to the relationship and its endpoints. Grid views use
+the same edges for cells between exposed rows and columns. A feature chain must match a
+projected occurrence path, so a connection through one usage does not attach to another
+usage of the same type.
+
+The opt-in `Spec42ViewRenderings` library defines relationship matrix renderings for Grid
+views. The projection recognizes specializations of the library's `asRelationshipMatrix`
+usage and requires one relationship choice and one row orientation. The matrix metadata
+selects cells of that relationship family. Target rows transpose the matrix while retaining
+the original direction and identity of each edge. Grid views with default rendering still
+use their existing layout.
+
+General views support `asTreeDiagram`. Their ownership edges feed a top-down decomposition
+layout while the complete semantic graph remains in the projection. For `asTextualNotation`,
+the projection selects the authored source ranges of exposed roots and excludes owned
+declarations rejected by the view's filters. The product formats those excerpts from the
+same immutable source revision resolved by the model. The `textualNotation` field carries
+the result for rendering and export.
+
+Interconnection notation works on interconnection views and on general views whose exposed
+roots are parts or part definitions. In the latter case the product retains the general
+projection and supplies `interconnectionMetadata` over the same occurrences. The drawing
+uses the typed interconnection metadata, connector edges and port families. A nonstructural
+exposed root produces the typed unsupported-rendering reason.
+
 The JSON product contains `schemaVersion`, dependency-complete `modelDigest`, `selectedView`,
 `documents`, `sources`, `references`, `completeness`, and `projection`. Documents, source ranges,
 and public semantic references are interned once. All integer references are zero-based foreign
@@ -138,7 +198,7 @@ complete item/part subtree; a descendant never becomes a loose root because its 
 
 ## Generated consumer contract
 
-The schema-12 wire shape is declared in `crates/diagram_product/src/wire.rs`. Unsupported-syntax
+The schema-15 wire shape is declared in `crates/diagram_product/src/wire.rs`. Unsupported-syntax
 reasons carry `diagnostics`, each with a `code`, `message`, and interned `source` index.
 Its `projection` is a discriminated union keyed by the view kind, so each view carries only its own metadata and scene
 shape. The Rust publisher validates every product against this contract before returning it.
@@ -166,6 +226,10 @@ bounds and any KerML expression that is not a SysML usage are never nodes of a v
 TypeScript consumers. A product of an earlier schema is not accepted. The renderer's legacy pre-schema-5 adapters
 remain boundary-only compatibility code. A future incompatible wire change must increment `schemaVersion`, regenerate
 the bindings, update the checked-in product corpus, and migrate consumers in the same change.
+
+Element table rows are read-only projections. Which rows and cells can be edited is answered by
+the model edit planner, never by the product; see
+[`MODEL_EDITING_CONTRACT.md`](MODEL_EDITING_CONTRACT.md).
 
 ## Sequence ordering and incomplete content
 
@@ -227,3 +291,58 @@ The Views picker groups by namespace and sorts names alphabetically, retaining c
 as selection identities. Viewport transforms are presentation state; node disclosure indexes
 are retained only at the same model digest. Onscreen canvas transparency is scoped to the panel;
 exports independently choose a white (default) or transparent canvas and retain semantic fills.
+
+## Saved manual layout
+
+A reader may move nodes of a general, interconnection, action-flow or state-transition view. All
+four are laid out into one typed scene (`diagram_draw::types::LaidOutScene`: nodes with their drawn `parent`, ports once each with
+their node and anchor, edges with their route), which drawing and manual layout read. Layout still
+places every node; a moved node then
+takes its saved position, relative to the top-left corner of the node it is drawn inside (the
+canvas for a top-level node), and carries the nodes drawn inside it along. A moved node is kept at
+or past where layout started its container's content, so containers grow only right and down to
+hold what moved into them, and the corner a saved position is relative to stays put. Only lines
+that touch a moved node are routed again (`diagram_draw::manual_layout`); a re-routed line keeps
+its label boxes, centred on its middle run. A connector between ports is routed from port to port: it leaves
+each port straight out of its side, or into its part when the other end lies inside that part, and
+ends on the side of the port's square. An action flow's parameter flows and successions are routed
+again by the layout step that routes them between parameter boxes. A drawn node is the product node
+its id indexes, or for a state vertex the product node it records; a pseudostate draws none and
+keeps its automatic place. Frames carry the drawn node id, so the client finds a dragged node's
+presentation key from its frame. Nodes no one moved keep their automatic place, so an element
+added to the model is placed as before. Other view kinds draw as laid out.
+
+`spec42/draw` takes `positions`, by presentation key, and returns each drawn node's frame (box
+and drawn parent) by presentation key, from which the client measures a dropped node's new
+place. Presentation keys hash machine-specific document identities, so a saved layout is keyed
+differently: `spec42/viewLayout` answers, for the view on screen, the file its layout is saved in,
+the view's key, and each node's **layout key**: the qualified name of the node's view root and the
+name of each element along its occurrence path, `/`-separated (`Plant::drive/engine/output`). A
+node with an unnamed element on its path, or whose key another node of the view shares, has no
+layout key and cannot be saved.
+
+Layouts are saved under the project root (the folder of the nearest `.project.json`, else the
+editor's workspace folder), in `.spec42/layout/` mirroring the declaring document's path:
+`structure/Vehicle.sysml` saves to `.spec42/layout/structure/Vehicle.sysml.json`. A document
+outside every root keeps moved positions for the session only, per project and view. Without a
+manifest, the editor asks before saving there: "Save Here" is remembered for the workspace, and
+"Not Now" keeps positions for the session until the window closes. The file, written with sorted keys and whole-pixel
+coordinates so that it diffs cleanly:
+
+```json
+{
+  "version": 1,
+  "views": {
+    "Vehicle::structure": {
+      "nodes": {
+        "Vehicle::Car": { "x": 40, "y": 120 }
+      }
+    }
+  }
+}
+```
+
+A view's key is its qualified name, or `default:` and the view kind for a default view. Only
+moved nodes are recorded. Entries that name no node of the view are ignored. A file of an
+unknown version is treated as absent.
+

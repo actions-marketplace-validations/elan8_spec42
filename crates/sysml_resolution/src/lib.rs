@@ -12,6 +12,7 @@ use source_identity::{
     ContentDigest, RootDigest, SourceLanguage, SourceManifest, SourceManifestEntry, SourceRole,
 };
 
+mod action_body;
 mod action_query;
 mod check;
 mod connection_query;
@@ -40,6 +41,7 @@ mod redefinition_query;
 mod requirement_query;
 mod resolve;
 mod specialization_query;
+mod state_query;
 pub mod syntax;
 
 /// The semantic contract version every resolved publication is recorded under.
@@ -68,6 +70,7 @@ mod type_query;
 mod verification;
 mod view_query;
 
+pub use action_body::{PublishedActionBody, PublishedActionBranch, PublishedActionStep};
 pub use action_query::{
     ActionArgumentId, ActionDerivedFactCollection, ActionDerivedFactKind, ActionDerivedFactOutcome,
     ActionDerivedFactPrerequisite, ActionInputParameterId, ActionOwnedMembershipId,
@@ -92,15 +95,18 @@ pub use diagnostics::{
 };
 pub use diagram_query::{
     DiagramBrowserMembers, DiagramBrowserRow, DiagramCompartment, DiagramCompartmentKind,
-    DiagramCompartmentProvenance, DiagramEdge, DiagramEdgeKind, DiagramElement,
-    DiagramElementTyping, DiagramEndpointOccurrence, DiagramIncompleteReason, DiagramMembership,
-    DiagramOccurrenceIdentity, DiagramRelationship, DiagramRelationshipEndpoint,
-    DiagramRelationshipKind, DiagramRelationshipTarget, DiagramScene, DiagramSemanticReference,
+    DiagramCompartmentProvenance, DiagramDefaultView, DiagramEdge, DiagramEdgeKind, DiagramElement,
+    DiagramElementTable, DiagramElementTyping, DiagramEndpointOccurrence, DiagramIncompleteReason,
+    DiagramMatrixRelationship, DiagramMatrixRows, DiagramMatrixSelection, DiagramMembership,
+    DiagramNonstandardView, DiagramOccurrenceIdentity, DiagramProjectedView, DiagramRelationship,
+    DiagramRelationshipEndpoint, DiagramRelationshipKind, DiagramRelationshipTarget,
+    DiagramRendering, DiagramRenderingKind, DiagramScene, DiagramSemanticReference,
     DiagramSequenceCycleStep, DiagramSequenceEndpoint, DiagramSequenceMessage,
     DiagramSequenceOrder, DiagramSequenceScene, DiagramStateTransition,
     DiagramStateTransitionScene, DiagramStateVertex, DiagramStateVertexKind,
-    DiagramSuccessionGuard, DiagramTransitionFeature, DiagramViewCatalogEntry, DiagramViewKind,
-    DiagramViewProjection,
+    DiagramSuccessionGuard, DiagramTableColumn, DiagramTableRow, DiagramTextualFragment,
+    DiagramTraceabilityKind, DiagramTransitionFeature, DiagramViewCatalogEntry,
+    DiagramViewDeclaration, DiagramViewKind, DiagramViewName, DiagramViewProjection,
 };
 pub use evaluation::{
     AnalysisEvaluation, AuthoredUnit, ElementEvaluation, EvaluatedScalar, EvaluationFailure,
@@ -109,6 +115,7 @@ pub use evaluation::{
 pub use expression::{
     ContextualExpressionOutcome, ExpressionNode, ExpressionNodeKind, ExpressionOperator,
     ExpressionOutcome, ExpressionResultTyping, PublishedContextualExpression, PublishedExpression,
+    PublishedUnboundInput,
 };
 pub use feature_query::FeatureDerivedRelationshipCollection;
 pub use inspection::{
@@ -131,6 +138,9 @@ pub use model::query::{
     ImportRemainder, ImportRemainderReason, QualificationCandidate, ReferenceRepair,
     ReferenceRepairOutcome, RepairNamespace, RepairSlot,
 };
+pub use model::query::{
+    EditPlan, EditRefusal, EditTarget, NewMember, SuggestedView, UsageKind, ViewSuggestion,
+};
 pub use namespace_query::{NamespaceDerivedElementCollection, NamespaceImportDerivedElement};
 pub use projection::{
     AdmittedSourceCounts, ContextualEvaluationOutcome, LibraryElementInclusion,
@@ -151,6 +161,10 @@ pub use requirement_query::{
 };
 pub use specialization_query::{
     SpecializationCheckKind, SpecializationCheckOutcome, SpecializationCheckPrerequisite,
+};
+pub use state_query::{
+    PublishedEffect, PublishedGuard, PublishedState, PublishedStateMachine, PublishedTransition,
+    PublishedTrigger,
 };
 pub use sysml_contract::EffectiveNameProvenance;
 pub use traceability::{
@@ -175,8 +189,9 @@ use pipeline::{OwnedSourceRecord, SemanticModelBuildCoordinator};
 
 /// Owner-measured elapsed times for the stable publication barriers.
 ///
-/// Parallel phase durations are wall time rather than summed worker CPU time. Source acquisition
-/// and request construction happen outside these measurements.
+/// Parallel phase durations are wall time rather than summed worker CPU time, except
+/// `namespace_checks`. Source acquisition and request construction happen outside these
+/// measurements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildMeasurements {
     pub parse: std::time::Duration,
@@ -187,7 +202,9 @@ pub struct BuildMeasurements {
     pub evaluation: std::time::Duration,
     pub indexing: std::time::Duration,
     pub diagnostics: std::time::Duration,
-    /// Namespace membership-identity checks, measured inside `diagnostics` by their owner.
+    /// Namespace membership-identity checks, measured inside `diagnostics` by their owner and
+    /// summed over the documents. A parallel build checks documents at the same time, so this can
+    /// exceed the wall time of `diagnostics`.
     /// This observation is excluded from publication identity and semantic results.
     pub namespace_checks: std::time::Duration,
     /// How many admitted documents this build lowered itself: a memo miss, or no memo at all.
@@ -441,6 +458,8 @@ pub struct BuildRequest {
     /// service handles, and the only trace a consumer sees is the counted facts on
     /// [`BuildMeasurements`].
     lowering: Option<std::sync::Arc<lower::memo::LoweringMemo>>,
+    /// Empty `lowering` once this build has spliced its documents.
+    release_lowering: bool,
     cancellation: Option<publication::BuildCancellation>,
 }
 
@@ -594,6 +613,7 @@ impl BuildRequest {
             },
             syntax: None,
             lowering: None,
+            release_lowering: false,
             cancellation: None,
         })
     }
@@ -609,6 +629,12 @@ impl BuildRequest {
     /// reuse cannot change what is built.
     pub(crate) fn with_lowering(mut self, memo: std::sync::Arc<lower::memo::LoweringMemo>) -> Self {
         self.lowering = Some(memo);
+        self
+    }
+
+    /// Whether to empty the lowering memo once this build has spliced its documents.
+    pub(crate) fn releasing_lowering(mut self, release: bool) -> Self {
+        self.release_lowering = release;
         self
     }
 
@@ -849,6 +875,7 @@ fn build_parts(
             &request.reported,
             pipeline::BuildControls {
                 lowering_memo: request.lowering.as_deref(),
+                release_lowering: request.release_lowering,
                 cancellation: request.cancellation.as_ref(),
             },
         )?;
@@ -957,6 +984,38 @@ impl PublishedResolution {
         self.model.prepare_rename(document, position, new_name)
     }
 
+    /// The named definitions a new usage of `kind` may be typed by; see [`EditTarget::AddUsage`].
+    pub fn usage_types(&self, kind: UsageKind) -> Box<[SymbolId]> {
+        self.model.usage_types(kind)
+    }
+
+    /// Whether the occurrence path ends at a feature a connection can join; see
+    /// [`EditTarget::Connect`].
+    pub fn connectable(&self, path: &[SymbolId]) -> bool {
+        self.model.connectable_path(path).is_ok()
+    }
+
+    /// The standard views that fit `subject`, each with the authored view that already shows it
+    /// that way; see [`EditTarget::AddView`].
+    pub fn view_suggestions(&self, subject: SymbolId) -> Box<[ViewSuggestion]> {
+        self.model.view_suggestions(subject)
+    }
+
+    /// Up to `limit` elements to suggest views of in a model without them, each with where its
+    /// name is declared.
+    pub fn suggested_view_subjects(&self, limit: usize) -> Box<[(SymbolId, SourceLocation)]> {
+        self.model.suggested_view_subjects(limit)
+    }
+
+    /// Plan a model edit requested from a view; see [`EditTarget`].
+    pub fn plan_edit(
+        &self,
+        target: EditTarget,
+        value: Option<&str>,
+    ) -> Result<EditPlan, EditRefusal> {
+        self.model.plan_edit(target, value)
+    }
+
     pub fn visible_members(
         &self,
         document: &str,
@@ -1024,6 +1083,18 @@ impl PublishedResolution {
         self.model.evaluate(symbol)
     }
 
+    /// The same contextual evaluation rows used in the whole-model projection, for one context.
+    pub fn contextual_evaluations(
+        &self,
+        context: SymbolId,
+    ) -> QueryOutcome<Box<[ProjectedContextualEvaluation]>> {
+        if let Err(outcome) = self.model.single_declaration(context) {
+            return outcome;
+        }
+        self.model
+            .resolved_outcome(self.model.contextual_evaluations_for_projection(context))
+    }
+
     /// The resolved structure of one element's authored constraint / calc / value expression.
     ///
     /// Every feature reference is paired with the specific inherited or redefined feature it
@@ -1039,6 +1110,24 @@ impl PublishedResolution {
     /// segment, the same path [`PublishedConnector`] publishes for model export.
     pub fn connector(&self, symbol: SymbolId) -> QueryOutcome<Option<PublishedConnector>> {
         self.model.connector(symbol)
+    }
+
+    /// The states and transitions one state usage or state definition owns directly.
+    ///
+    /// `Ok(None)` when `symbol` is not a state usage or state definition. Sources, targets,
+    /// triggers, guards and effects are the facts resolution already settled; this performs
+    /// no new analysis and does not require a state-transition view.
+    pub fn state_machine(&self, symbol: SymbolId) -> QueryOutcome<Option<PublishedStateMachine>> {
+        self.model.state_machine(symbol)
+    }
+
+    /// The steps one action usage or definition owns, in source order.
+    ///
+    /// `Ok(None)` when `symbol` is not an action. Each condition and assigned value is the
+    /// expression publication already settled. An `if` branch whose actions were not marked
+    /// stays unmarked rather than being merged into the other branch.
+    pub fn action_body(&self, symbol: SymbolId) -> QueryOutcome<Option<PublishedActionBody>> {
+        self.model.action_body(symbol)
     }
 
     /// The effective expression body and bindings in a derived type or typed usage, with
@@ -1579,7 +1668,14 @@ impl DebugQueries<'_> {
     }
 
     pub fn write_diagnostics_sexpr(&self, output: &mut dyn fmt::Write) -> fmt::Result {
-        self.model.write_diagnostics_sexpr(output)
+        self.model.write_diagnostics_sexpr(output, false)
+    }
+
+    pub fn write_diagnostics_with_messages_sexpr(
+        &self,
+        output: &mut dyn fmt::Write,
+    ) -> fmt::Result {
+        self.model.write_diagnostics_sexpr(output, true)
     }
 
     pub fn write_navigation_sexpr(&self, output: &mut dyn fmt::Write) -> fmt::Result {
@@ -1598,6 +1694,10 @@ impl DebugQueries<'_> {
         self.model.write_metadata_annotations_sexpr(output)
     }
 
+    /// Stream canonical directional binding paths for snapshot inspection.
+    pub fn write_binding_paths_sexpr(&self, output: &mut dyn fmt::Write) -> fmt::Result {
+        self.model.write_binding_paths_sexpr(output)
+    }
     pub fn write_connections_sexpr(&self, output: &mut dyn fmt::Write) -> fmt::Result {
         self.model.write_connections_sexpr(output)
     }
@@ -1660,6 +1760,126 @@ mod tests {
         )
         .unwrap();
         build(request).unwrap()
+    }
+
+    #[test]
+    fn compact_declaration_facts_and_contextual_expressions_preserve_semantics() {
+        let published = publication_for(&[
+            (
+                "memory://a.sysml",
+                "package A {                  part def Base {                      attribute x = 2 + 3;                      attribute y = x + 1;                      part sub[0..2];                  }                  part def Derived :> Base {                      attribute :>> x = 10;                  }                  }",
+            ),
+            (
+                "memory://b.sysml",
+                "package B {                  private import A::*;                  part d : Derived;                  part plain;                  }",
+            ),
+        ]);
+        let model = &published.model;
+        let find = |qn: &str| {
+            model
+                .storage
+                .declarations
+                .iter()
+                .enumerate()
+                .find_map(|(i, _)| {
+                    let id = crate::model::DeclarationId::from_index(i).ok()?;
+                    (model.qualified_names.qualified_name(id) == Some(qn)).then_some(id)
+                })
+                .unwrap_or_else(|| panic!("missing declaration {qn}"))
+        };
+        let sub = find("A::Base::sub");
+        assert!(model.storage.declaration_facts[sub.index()]
+            .multiplicity
+            .is_some());
+        let plain = find("B::plain");
+        assert!(model.storage.declaration_facts[plain.index()]
+            .multiplicity
+            .is_none());
+        assert!(model.storage.declaration_facts[plain.index()]
+            .rare
+            .is_none());
+        let derived = find("A::Derived");
+        let y = find("A::Base::y");
+        let row = model
+            .resolved_expressions
+            .contextual
+            .get(&(derived, y))
+            .expect("inherited expression y in Derived");
+        assert!(row.resolved_unit().is_none());
+        assert!(row.unbound_inputs().is_empty());
+    }
+
+    #[test]
+    fn inherited_names_per_scope_preserves_shadowing_diamonds_and_cycles() {
+        let published = publication_for(&[(
+            "memory://inherited.sysml",
+            "package P {              part def Base { attribute shared; attribute onlyBase; }              part def Left :> Base { attribute shared; attribute fromLeft; }              part def Right :> Base { attribute fromRight; }              part def Diamond :> Left, Right {                  attribute useShared = shared;                  attribute useBase = onlyBase;                  attribute useLeft = fromLeft;                  attribute useRight = fromRight;              }              part def CycleA :> CycleB { attribute a; }              part def CycleB :> CycleA { attribute b; }              }",
+        )]);
+        let model = &published.model;
+        let find = |qn: &str| {
+            model
+                .storage
+                .declarations
+                .iter()
+                .enumerate()
+                .find_map(|(i, _)| {
+                    let id = crate::model::DeclarationId::from_index(i).ok()?;
+                    (model.qualified_names.qualified_name(id) == Some(qn)).then_some(id)
+                })
+                .unwrap_or_else(|| panic!("missing declaration {qn}"))
+        };
+        let name_of =
+            |id: crate::model::DeclarationId| match model.storage.declarations[id.index()].name {
+                crate::lower::facts::DeclaredName::Resolved(n) => n,
+                _ => panic!("unnamed"),
+            };
+        let diamond = find("P::Diamond");
+        let base_only = find("P::Base::onlyBase");
+        let left_shared = find("P::Left::shared");
+        let cycle_a = find("P::CycleA");
+        let cycle_b_attr = find("P::CycleB::b");
+        assert_eq!(
+            model
+                .resolution
+                .inherited_names
+                .candidates(Some(diamond), name_of(base_only)),
+            &[base_only]
+        );
+        assert_eq!(
+            model
+                .resolution
+                .inherited_names
+                .candidates(Some(diamond), name_of(left_shared)),
+            &[left_shared]
+        );
+        assert_eq!(
+            model
+                .resolution
+                .inherited_names
+                .candidates(Some(cycle_a), name_of(cycle_b_attr)),
+            &[cycle_b_attr]
+        );
+    }
+
+    #[test]
+    fn reusing_the_connector_steps_type_index_equals_building_it_from_settled_facts() {
+        let published = publication_for(&[(
+            "memory://connector.kerml",
+            "package P { classifier Holder { feature a; feature b; } \
+             classifier Sub specializes Holder { feature c; } \
+             connector pair { end feature e1 ::> Holder::a; end feature e2 ::> Holder::b; } \
+             connector mixed { end feature e1 ::> Holder::a; end feature e2 ::> Sub::c; } \
+             feature chained chains pair.e1; }",
+        )]);
+        let model = &published.model;
+        let connectors =
+            crate::index::connector_context::context_featuring_candidates(&model.storage).unwrap();
+        assert!(connectors
+            .iter()
+            .any(|connector| !model.types.featuring_types(*connector).is_empty()));
+        let rebuilt =
+            crate::index::types::TypeIndex::build(&model.storage, &model.resolution).unwrap();
+        assert_eq!(model.types, rebuilt);
     }
 
     fn position_of(source: &str, needle: &str) -> TextPosition {
@@ -1937,7 +2157,7 @@ mod tests {
     }
 
     /// Cursor ownership and effective-scope enumeration are indexed: growing an unrelated
-    /// package changes neither the span-tree descent nor the selected scopes' member ranges.
+    /// package changes neither the span-tree descent nor the selected scopes' merged members.
     #[test]
     fn visible_members_cost_is_independent_of_unrelated_scope_contents() {
         let thin_other = format!("package Other {{\n{}}}\n", padding(1));

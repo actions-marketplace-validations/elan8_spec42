@@ -1657,3 +1657,113 @@ fn an_unresolved_import_makes_dependency_selection_explicitly_recovered() {
         QueryAnswer::Resolved(_)
     ));
 }
+
+/// Constructs the OMG Pilot accepts that the parser reported as syntax errors (#667): `perform` in a
+/// use case body and a `return` with both a typing and a subsetting. (The `view` constructs of the
+/// issue only produce syntax diagnostics, which are not part of this crate's publication; the
+/// parser's tests cover them.) An unresolved name or a recovered member here is a regression.
+fn assert_accepted(source: &str) {
+    let diagnostics = diagnostics_for(source);
+    let rejected: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            let message = diagnostic.message();
+            let code = format!("{:?}", diagnostic.code());
+            code.contains("Recovered")
+                || code.contains("MissingBodyOrSemicolon")
+                || code.contains("UnexpectedKeywordInScope")
+                || code.contains("UnresolvedReference")
+                || message.contains("unexpected token")
+        })
+        .collect();
+    assert!(
+        rejected.is_empty(),
+        "expected {source:?} to be accepted, got {rejected:#?}"
+    );
+}
+
+#[test]
+fn a_use_case_body_accepts_perform_action_and_perform_of_a_reference() {
+    assert_accepted(
+        "package P {\n\
+         \taction def Brew;\n\
+         \taction brewing : Brew;\n\
+         \tuse case def MakeTea { subject kettle; perform action brew : Brew; }\n\
+         \tuse case makeTea { perform brewing; }\n\
+         }\n",
+    );
+}
+
+#[test]
+fn a_calc_return_may_carry_a_typing_and_a_subsetting_in_either_order() {
+    for return_line in [
+        "return y : R :> base = x;",
+        "return y :> base : R = x;",
+        "return y : R :> base;",
+    ] {
+        assert_accepted(&format!(
+            "package P {{\n\
+             \tattribute def R;\n\
+             \tattribute base : R;\n\
+             \tcalc def Double {{ in x : R; {return_line} }}\n\
+             }}\n"
+        ));
+    }
+}
+
+/// `requirement redefines r { ... }` is a redefinition of the inherited requirement, so its body
+/// names the features that requirement provides. The parser dropped the clause for requirement
+/// usages and lowering never saw it, so `own` stayed unresolved even though `part redefines r` worked.
+#[test]
+fn requirement_usage_redefinition_lets_its_body_name_the_redefined_features() {
+    for spelling in ["requirement redefines r", "requirement r :>> r"] {
+        let output = build_semantic_sexpr(&format!(
+            "package P {{\n\
+             \trequirement def Spec {{ requirement r {{ attribute own : ScalarValues::Real; }} }}\n\
+             \trequirement s : Spec {{\n\
+             \t\t{spelling} {{ attribute :>> own = 1; }}\n\
+             \t}}\n\
+             }}\n"
+        ));
+        assert!(
+            output.contains(
+                "(authored-target \"own\")\n      (outcome (status resolved) (target (node (document \"memory://test/enum.sysml\") (qualified-name \"P::Spec::r::own\")))))"
+            ),
+            "`{spelling}`: expected the redefined feature `own` to resolve, got:\n{output}"
+        );
+        assert!(
+            output.contains("(kind redefinition) (ordinal 0))\n      (authored-target \"r\")\n      (outcome (status resolved)"),
+            "`{spelling}`: expected the redefinition of `r` to resolve, got:\n{output}"
+        );
+    }
+}
+
+/// The shape the OMG Annex A vehicle model uses: a `satisfy` body narrows the requirement it
+/// satisfies and sets a feature that requirement inherits from its definition. A satisfy usage
+/// reference-subsets the requirement it satisfies, so it inherits that requirement's members.
+#[test]
+fn satisfy_body_requirement_redefinition_resolves_features_from_the_requirement_definition() {
+    let output = build_semantic_sexpr(
+        "package P {\n\
+         \tprivate import ScalarValues::*;\n\
+         \trequirement def MassRequirement { attribute massActual : Real; }\n\
+         \tpart def Vehicle { attribute mass : Real; }\n\
+         \trequirement spec { subject vehicle : Vehicle; requirement massReq : MassRequirement; }\n\
+         \tpart v : Vehicle {\n\
+         \t\tsatisfy spec by v {\n\
+         \t\t\trequirement massReq :>> massReq { attribute :>> massActual = v.mass; }\n\
+         \t\t}\n\
+         \t}\n\
+         }\n",
+    );
+    assert!(
+        output.contains("(authored-target \"massReq\")\n      (outcome (status resolved)"),
+        "expected the redefined nested requirement `massReq` to resolve, got:\n{output}"
+    );
+    assert!(
+        output.contains(
+            "(authored-target \"massActual\")\n      (outcome (status resolved) (target (node (document \"memory://test/enum.sysml\") (qualified-name \"P::MassRequirement::massActual\")))))"
+        ),
+        "expected `massActual` to resolve to the requirement definition's feature, got:\n{output}"
+    );
+}

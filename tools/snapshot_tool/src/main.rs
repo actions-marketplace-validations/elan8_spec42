@@ -53,7 +53,6 @@ use sysml_query::resolved_slice::{
     TypeDerivedRelationshipCollection,
 };
 use sysml_query::source::{SourceDocument as AdmittedDocument, SourceLanguage, SourceService};
-type QuerySourceDocument = AdmittedDocument;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -118,6 +117,7 @@ struct EditorProbes {
 enum LibrarySelection {
     None,
     Standard,
+    StandardAndSpec42ViewRenderings,
 }
 
 /// Closed repository-owned generator selection. Fixtures never supply filesystem paths.
@@ -131,7 +131,16 @@ enum GeneratorPlugin {
 struct DiagramSelection {
     kind: String,
     document: String,
-    qualified_name: String,
+    view: SelectedView,
+}
+
+/// Which view of the selected document a diagram fixture projects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectedView {
+    /// An authored view usage, by KerML qualified name (`viewQualifiedName`).
+    Authored(String),
+    /// The document's default view (`viewDefault=true`).
+    Default,
 }
 
 /// Generator selection parsed from fixture metadata. Execution is deliberately kept separate from
@@ -151,6 +160,7 @@ struct FixtureMeta {
     standard_library_documents: BTreeSet<String>,
     require_complete_publication: bool,
     require_no_diagnostics: bool,
+    diagnostic_messages: bool,
     normative_expectation: Option<NormativeExpectation>,
     legacy_rule_ids: Vec<String>,
 }
@@ -2428,7 +2438,9 @@ impl LibraryCorpus {
     fn documents(&self, selection: LibrarySelection) -> Result<&[AdmittedDocument], String> {
         match selection {
             LibrarySelection::None => Ok(&[]),
-            LibrarySelection::Standard => self.standard_documents.as_deref().map_err(Clone::clone),
+            LibrarySelection::Standard | LibrarySelection::StandardAndSpec42ViewRenderings => {
+                self.standard_documents.as_deref().map_err(Clone::clone)
+            }
         }
     }
 }
@@ -2985,7 +2997,23 @@ fn regenerate_snapshot(
         })
         .collect::<Result<Vec<_>, _>>()?;
     admitted_documents.extend_from_slice(libraries.documents(meta.libraries)?);
-    let standard_library_availability = if meta.libraries == LibrarySelection::Standard
+    if meta.libraries == LibrarySelection::StandardAndSpec42ViewRenderings {
+        admitted_documents.push(
+            libraries
+                .services
+                .source
+                .admit_memory(
+                    "snapshot",
+                    "spec42.library/Spec42ViewRenderings.sysml",
+                    include_str!(
+                        "../../../libraries/diagram-renderings/Spec42ViewRenderings.sysml"
+                    ),
+                    SourceKind::Library,
+                )
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    let standard_library_availability = if meta.libraries != LibrarySelection::None
         || !meta.standard_library_documents.is_empty()
     {
         sysml_query::StandardLibraryAvailability::Available
@@ -3019,11 +3047,10 @@ fn regenerate_snapshot(
     .map_err(|error| format!("{}: hover workspace failed: {error}", path.display()))?;
     let canonical = render_owned_sections(
         &canonical_model,
-        &documents,
-        &source_documents,
         &hover_workspace,
         &probes,
         &qualified_reference_probes,
+        meta.diagnostic_messages,
         // The projection section is opt-in and its composition is not free, so it is rendered
         // only for the fixtures that declare a `# PROJECTION` section.
         raw_section(fixture, "PROJECTION").is_some(),
@@ -3126,6 +3153,8 @@ fn regenerate_snapshot(
     } else {
         replace_section(&fixture, "CONNECTIONS", &canonical.connections).unwrap_or(fixture)
     };
+    // Binding occurrence paths are opt-in, like the full projection section.
+    let fixture = replace_section(&fixture, "BINDINGS", &canonical.bindings).unwrap_or(fixture);
     // The whole-model projection section is opt-in: a fixture carries it only if it already
     // declares a `# PROJECTION` section. It is not corpus-wide -- the deep content is covered by
     // the sibling sections, and this one exists for the composition, ordering and envelope.
@@ -7216,13 +7245,13 @@ fn load_repository_sources(
                         | std::path::Component::Prefix(_)
                 )
             })
-            || !relative.starts_with("examples/")
+            || !(relative.starts_with("examples/") || relative.starts_with("tests/fixtures/"))
             || relative_path
                 .extension()
                 .is_none_or(|extension| extension != "sysml")
         {
             return Err(format!(
-                "{}: repositorySources entry must be a repository-relative examples/*.sysml path: {relative:?}",
+                "{}: repositorySources entry must be a .sysml path under examples/ or tests/fixtures/: {relative:?}",
                 fixture_path.display()
             ));
         }
@@ -7391,9 +7420,49 @@ fn generation_arguments(
                 selection.document
             )
         })?;
+    let mut catalog = model.diagram_views().map_err(|error| {
+        format!(
+            "{}: diagram view catalog failed: {error}",
+            fixture_path.display()
+        )
+    })?;
+    catalog.extend(model.default_diagram_views().map_err(|error| {
+        format!(
+            "{}: default diagram views failed: {error}",
+            fixture_path.display()
+        )
+    })?);
+    let qualified_name = match &selection.view {
+        SelectedView::Authored(qualified_name) => qualified_name,
+        SelectedView::Default => {
+            let matches = catalog
+                .iter()
+                .filter(|view| {
+                    matches!(
+                        &view.reference,
+                        DiagramSemanticReference::DefaultView { document: uri }
+                            if uri.as_str() == document.uri().as_str()
+                    ) && diagram_kind_id(view.kind) == selection.kind
+                })
+                .collect::<Vec<_>>();
+            return match matches.as_slice() {
+                [view] => Ok(vec![view.handle.clone()]),
+                [] => Err(format!(
+                    "{}: {:?} has no default {:?} view",
+                    fixture_path.display(),
+                    selection.document,
+                    selection.kind
+                )),
+                _ => Err(format!(
+                    "{}: the default view is not unique in the active publication",
+                    fixture_path.display()
+                )),
+            };
+        }
+    };
     let reference = QualifiedElementReference {
         document: Some(document.uri().as_str().into()),
-        qualified_name: selection.qualified_name.clone().into(),
+        qualified_name: qualified_name.clone().into(),
         expected_kind: Some(expected_kind),
     };
     let target = match publication
@@ -7407,17 +7476,11 @@ fn generation_arguments(
             return Err(format!(
                 "{}: diagram view reference {:?} in {:?} did not resolve: {outcome:?}",
                 fixture_path.display(),
-                selection.qualified_name,
+                qualified_name,
                 selection.document
             ))
         }
     };
-    let catalog = model.diagram_views().map_err(|error| {
-        format!(
-            "{}: diagram view catalog failed: {error}",
-            fixture_path.display()
-        )
-    })?;
     let matches = catalog
         .iter()
         .filter(|view| {
@@ -7484,6 +7547,7 @@ struct OwnedSections {
     expressions: String,
     metadata_annotations: String,
     connections: String,
+    bindings: String,
     projection: String,
     diagnostics: String,
     navigation: String,
@@ -7516,17 +7580,23 @@ impl OwnedSections {
 
 fn render_owned_sections(
     model: &PublishedModel,
-    documents: &[SourceDocument],
-    source_documents: &[QuerySourceDocument],
     hover_workspace: &InMemoryWorkspace,
     probes: &EditorProbes,
     qualified_reference_probes: &[QualifiedReferenceProbe],
+    diagnostic_messages: bool,
     render_projection: bool,
 ) -> Result<OwnedSections, String> {
     // Both strings are complete owner-defined projections. The SMG includes publication phase,
     // completeness, evaluation state, and all owned facts; diagnostics includes canonical order.
     let smg = render_semantic_model(model)?;
-    let diagnostics = render_diagnostics(model, documents, source_documents)?;
+    let mut diagnostics = String::new();
+    let debug = model.debug();
+    if diagnostic_messages {
+        debug.write_diagnostics_with_messages_sexpr(&mut diagnostics)
+    } else {
+        debug.write_diagnostics_sexpr(&mut diagnostics)
+    }
+    .map_err(|error| format!("diagnostic rendering failed: {error}"))?;
     let mut types = String::new();
     model
         .debug()
@@ -7542,6 +7612,11 @@ fn render_owned_sections(
         .debug()
         .write_metadata_annotations_sexpr(&mut metadata_annotations)
         .map_err(|error| format!("metadata-annotation rendering failed: {error}"))?;
+    let mut bindings = String::new();
+    model
+        .debug()
+        .write_binding_paths_sexpr(&mut bindings)
+        .map_err(|e| format!("binding-path rendering: {e}"))?;
     let mut connections = String::new();
     model
         .debug()
@@ -7579,6 +7654,7 @@ fn render_owned_sections(
         expressions,
         metadata_annotations,
         connections,
+        bindings,
         projection,
         diagnostics,
         navigation,
@@ -7684,6 +7760,7 @@ fn ensure_sections_balanced(sections: &OwnedSections) -> Result<(), String> {
     ensure_balanced("EXPRESSIONS", &sections.expressions)?;
     ensure_balanced("METADATA ANNOTATIONS", &sections.metadata_annotations)?;
     ensure_balanced("CONNECTIONS", &sections.connections)?;
+    ensure_balanced("BINDINGS", &sections.bindings)?;
     ensure_balanced("PROJECTION", &sections.projection)?;
     ensure_balanced("DIAGNOSTICS", &sections.diagnostics)?;
     ensure_balanced("NAVIGATION", &sections.navigation)?;
@@ -7703,19 +7780,6 @@ fn render_semantic_model(model: &PublishedModel) -> Result<String, String> {
         .write_semantic_sexpr(&mut output)
         .map_err(|error| format!("semantic-model rendering failed: {error}"))?;
     Ok(output)
-}
-
-fn render_diagnostics(
-    model: &PublishedModel,
-    _documents: &[SourceDocument],
-    _source_documents: &[QuerySourceDocument],
-) -> Result<String, String> {
-    let mut rendered = String::new();
-    model
-        .debug()
-        .write_diagnostics_sexpr(&mut rendered)
-        .map_err(|error| format!("diagnostic rendering failed: {error}"))?;
-    Ok(rendered)
 }
 
 fn parse_source_documents(
@@ -7784,6 +7848,7 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
             standard_library_documents: BTreeSet::new(),
             require_complete_publication: false,
             require_no_diagnostics: false,
+            diagnostic_messages: false,
             normative_expectation: None,
             legacy_rule_ids: Vec::new(),
         });
@@ -7798,6 +7863,7 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
     let mut view_kind = None;
     let mut view_document = None;
     let mut view_qualified_name = None;
+    let mut view_default = false;
     let mut source_expectation = None;
     let mut rule_family = None;
     let mut expectation = None;
@@ -7810,6 +7876,7 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
     let mut standard_library_documents = BTreeSet::new();
     let mut require_complete_publication = false;
     let mut require_no_diagnostics = false;
+    let mut diagnostic_messages = false;
     let mut seen = HashSet::new();
     for (line_index, line) in text.lines().enumerate() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
@@ -7832,6 +7899,7 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
                 | "viewKind"
                 | "viewDocument"
                 | "viewQualifiedName"
+                | "viewDefault"
                 | "source_expectation"
                 | "rule_family"
                 | "expectation"
@@ -7841,6 +7909,7 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
                 | "specification_id"
                 | "require_complete_publication"
                 | "require_no_diagnostics"
+                | "diagnostic_messages"
         ) && !seen.insert(key)
         {
             return Err(format!("{fallback_name}: duplicate META key {key:?}"));
@@ -7849,8 +7918,9 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
             "libraries" => selection = match value {
                 "none" => LibrarySelection::None,
                 "standard" => LibrarySelection::Standard,
+                "standard-and-spec42-view-renderings" => LibrarySelection::StandardAndSpec42ViewRenderings,
                 other => return Err(format!(
-                    "{fallback_name}: unknown META libraries value {other:?} (expected \"none\" or \"standard\")"
+                    "{fallback_name}: unknown META libraries value {other:?} (expected \"none\", \"standard\" or \"standard-and-spec42-view-renderings\")"
                 )),
             },
             "repositorySources" => {
@@ -7895,6 +7965,12 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
                     ));
                 }
                 view_qualified_name = Some(value.to_string());
+            }
+            "viewDefault" => {
+                if value != "true" {
+                    return Err(format!("{fallback_name}: META viewDefault must be true"));
+                }
+                view_default = true;
             }
             "source_expectation" => {
                 source_expectation = Some(SourceExpectation::parse(value, fallback_name)?);
@@ -7962,25 +8038,36 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
             "require_no_diagnostics" => {
                 require_no_diagnostics = parse_meta_bool(value, key, fallback_name)?;
             }
+            "diagnostic_messages" => {
+                diagnostic_messages = parse_meta_bool(value, key, fallback_name)?;
+            }
             _ => {}
         }
     }
     let generation = match (fixture_type.as_deref(), plugin) {
         (Some("generate"), Some(plugin)) => {
             let plugin = parse_generator_plugin(&plugin, fallback_name)?;
-            let diagram_selection = match (view_kind, view_document, view_qualified_name) {
-                (Some(kind), Some(document), Some(qualified_name)) => Some(DiagramSelection {
-                    kind,
-                    document,
-                    qualified_name,
-                }),
-                (None, None, None) => None,
-                _ => {
-                    return Err(format!(
-                        "{fallback_name}: META viewKind, viewDocument and viewQualifiedName must be specified together"
-                    ))
-                }
-            };
+            let diagram_selection =
+                match (view_kind, view_document, view_qualified_name, view_default) {
+                    (Some(kind), Some(document), Some(qualified_name), false) => {
+                        Some(DiagramSelection {
+                            kind,
+                            document,
+                            view: SelectedView::Authored(qualified_name),
+                        })
+                    }
+                    (Some(kind), Some(document), None, true) => Some(DiagramSelection {
+                        kind,
+                        document,
+                        view: SelectedView::Default,
+                    }),
+                    (None, None, None, false) => None,
+                    _ => {
+                        return Err(format!(
+                            "{fallback_name}: META viewKind and viewDocument must be specified together with exactly one of viewQualifiedName and viewDefault"
+                        ))
+                    }
+                };
             if diagram_selection.is_some() && plugin != GeneratorPlugin::NativeDiagram {
                 return Err(format!(
                     "{fallback_name}: typed view selection is only valid with plugin=native:diagram"
@@ -8001,16 +8088,20 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
                 "{fallback_name}: META plugin is only valid with type=generate"
             ))
         }
-        _ if view_kind.is_some() || view_document.is_some() || view_qualified_name.is_some() => {
+        _ if view_kind.is_some()
+            || view_document.is_some()
+            || view_qualified_name.is_some()
+            || view_default =>
+        {
             return Err(format!(
                 "{fallback_name}: view selection is only valid with type=generate"
             ))
         }
         _ => None,
     };
-    if !standard_library_documents.is_empty() && selection == LibrarySelection::Standard {
+    if !standard_library_documents.is_empty() && selection != LibrarySelection::None {
         return Err(format!(
-            "{fallback_name}: META standard_library_document cannot be combined with libraries=standard"
+            "{fallback_name}: META standard_library_document cannot be combined with a libraries selection other than none"
         ));
     }
     let has_normative_metadata = source_expectation.is_some()
@@ -8075,6 +8166,7 @@ fn parse_fixture_meta(fixture: &str, fallback_name: &str) -> Result<FixtureMeta,
         standard_library_documents,
         require_complete_publication,
         require_no_diagnostics,
+        diagnostic_messages,
         normative_expectation,
         legacy_rule_ids,
     })
@@ -8419,6 +8511,7 @@ const SECTION_ORDER: &[&str] = &[
     "EXPRESSIONS",
     "METADATA ANNOTATIONS",
     "CONNECTIONS",
+    "BINDINGS",
     "PROJECTION",
     "NAVIGATION",
     "EDITOR RESULTS",
@@ -8736,6 +8829,7 @@ mod tests {
                 standard_library_documents: BTreeSet::new(),
                 require_complete_publication: true,
                 require_no_diagnostics: true,
+                diagnostic_messages: false,
                 normative_expectation: None,
                 legacy_rule_ids: Vec::new(),
             }
@@ -9635,6 +9729,7 @@ mod tests {
                 standard_library_documents: BTreeSet::new(),
                 require_complete_publication: false,
                 require_no_diagnostics: false,
+                diagnostic_messages: false,
                 normative_expectation: Some(NormativeExpectation {
                     blocked_by: None,
                     ..expectation.clone()
@@ -10270,7 +10365,7 @@ mod tests {
                 diagram_selection: Some(DiagramSelection {
                     kind: "general-view".to_string(),
                     document: "model.sysml".to_string(),
-                    qualified_name: "Example::selected".to_string(),
+                    view: SelectedView::Authored("Example::selected".to_string()),
                 }),
             })
         );

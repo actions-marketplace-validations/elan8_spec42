@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use sysml_query::resolved_slice::ElementKind;
+use sysml_query::resolved_slice::{ElementKind, ElementSource};
 use sysml_query::resolved_slice::{TextPosition, TextRange};
 use url::Url;
 
@@ -32,23 +32,6 @@ pub const DEFAULT_TYPE_LOOKUP_KINDS: &[ElementKind] = &[
     ElementKind::Structure,
     ElementKind::DataType,
 ];
-pub const PART_TYPE_LOOKUP_KINDS: &[ElementKind] = &[ElementKind::PartDefinition];
-pub const PORT_TYPE_LOOKUP_KINDS: &[ElementKind] = &[
-    ElementKind::PortDefinition,
-    ElementKind::InterfaceDefinition,
-];
-pub const ATTRIBUTE_TYPE_LOOKUP_KINDS: &[ElementKind] = &[
-    ElementKind::AttributeDefinition,
-    ElementKind::ItemDefinition,
-    ElementKind::EnumerationDefinition,
-    ElementKind::OccurrenceDefinition,
-    // What the former `"kermlDecl"` string stood for. The KerML declaration kinds are now
-    // distinct metaclasses, so name the ones that can actually type an attribute.
-    ElementKind::DataType,
-    ElementKind::Classifier,
-    ElementKind::Class,
-    ElementKind::Structure,
-];
 const TIER_CONTEXTUAL_SNIPPET: i32 = 7000;
 const TIER_EXACT_SEMANTIC: i32 = 6000;
 const TIER_CONTEXT_COMPATIBLE_SAME_SCOPE: i32 = 5000;
@@ -66,7 +49,13 @@ pub enum CompletionContext {
     TypeReference {
         prefix: String,
         qualifier: Option<String>,
-        expected_kinds: &'static [ElementKind],
+        expected_kinds: Vec<ElementKind>,
+        /// Whether only `expected_kinds` (and packages) are offered: set where the slot's
+        /// declaration names its kind. Otherwise they are only ranked first.
+        only_expected: bool,
+        /// The keyword of the definition a "create" item declares when nothing fits: set for a
+        /// usage's type and a definition's specialization.
+        creates: Option<&'static str>,
     },
     QualifiedReference {
         prefix: String,
@@ -117,6 +106,9 @@ struct CompletionCandidate {
     element_kind: Option<ElementKind>,
     tier: i32,
     score: i32,
+    /// Where it is declared, ranking the workspace before libraries and those before the standard
+    /// library among otherwise equal candidates.
+    source_rank: u8,
 }
 
 #[derive(Debug, Default)]
@@ -149,12 +141,22 @@ pub fn complete_with_imports(
     let editor_text = workspace.editor_text(&uri).unwrap_or(published_text);
     let predates_source = editor_text != published_text;
     let semantic_position = position_in_previous_revision(published_text, editor_text, position);
-    let line_prefix = line_prefix_at_position(editor_text, position.line, position.character);
-    let context = refine_completion_context(detect_completion_context(&line_prefix));
+    let text_before =
+        crate::text::position_to_byte_offset(editor_text, position.line, position.character)
+            .and_then(|offset| editor_text.get(..offset))
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| {
+                std::borrow::Cow::Owned(line_prefix_at_position(
+                    editor_text,
+                    position.line,
+                    position.character,
+                ))
+            });
+    let context = refine_completion_context(detect_completion_context(&text_before));
     let hints = completion_semantic_hints(workspace, &uri, &context);
     let edit_shape = completion_edit_shape(position, context.prefix());
     let mut imports_truncated = false;
-    let items = rank_completion_candidates(collect_completion_candidates(
+    let mut items = rank_completion_candidates(collect_completion_candidates(
         workspace,
         &uri,
         semantic_position,
@@ -162,6 +164,14 @@ pub fn complete_with_imports(
         &hints,
         &edit_shape,
         (include_imports && !predates_source).then_some(&mut imports_truncated),
+    ));
+    items.extend(create_definition_item(
+        workspace,
+        &uri,
+        editor_text,
+        &context,
+        &edit_shape,
+        &items,
     ));
     let mut semantic_status = workspace
         .published_model()
@@ -177,7 +187,164 @@ pub fn complete_with_imports(
     })
 }
 
-pub fn detect_completion_context(line_prefix: &str) -> CompletionContext {
+/// When nothing offered fits the name typed in a type position, an item that keeps the name and
+/// declares the missing definition in the enclosing package, above the member the usage is in,
+/// placed by the same rule as the create-definition quick fix.
+fn create_definition_item(
+    workspace: &impl WorkspaceSnapshot,
+    uri: &Url,
+    editor_text: &str,
+    context: &CompletionContext,
+    edit_shape: &CompletionEditShape,
+    offered: &[CompletionItemDto],
+) -> Option<CompletionItemDto> {
+    let CompletionContext::TypeReference {
+        prefix,
+        qualifier: None,
+        creates: Some(keyword),
+        ..
+    } = context
+    else {
+        return None;
+    };
+    let mut characters = prefix.chars();
+    let valid = characters
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && characters.all(|ch| ch.is_alphanumeric() || ch == '_')
+        && !sysml_query::syntax::is_reserved_keyword(prefix);
+    let lowered = prefix.to_lowercase();
+    if !valid
+        || offered
+            .iter()
+            .any(|item| item.label.to_lowercase().starts_with(&lowered))
+    {
+        return None;
+    }
+    let declaration = format!("{keyword} def {prefix};");
+    let language = workspace
+        .parsed(uri)
+        .map(|parsed| parsed.language())
+        .unwrap_or_default();
+    let parsed =
+        sysml_query::syntax::SyntaxService::new().parse_text_with_language(editor_text, language);
+    let cursor = edit_shape.replace_range.start.line;
+    let outline = parsed.outline();
+    let package = innermost_package(&outline, cursor);
+    // Not where a member of that namespace already has the name, of whatever kind.
+    let members = package
+        .as_ref()
+        .map_or(outline.as_slice(), |package| package.children.as_slice());
+    if members.iter().any(|member| {
+        member.name == *prefix || member.short_name.as_deref() == Some(prefix.as_str())
+    }) {
+        return None;
+    }
+    let (at, text) = crate::source_edit::above_holding_member(
+        editor_text,
+        package.as_ref(),
+        &outline,
+        cursor,
+        &declaration,
+    )?;
+    Some(CompletionItemDto {
+        label: format!("Create {keyword} def {prefix}"),
+        kind: Some(CompletionItemKindDto::Snippet),
+        detail: Some(format!("Declare `{keyword} def {prefix}` and use it here")),
+        documentation: None,
+        documentation_is_markdown: false,
+        label_details: None,
+        filter_text: Some(prefix.clone()),
+        text_edit: Some(CompletionTextEditDto {
+            range: edit_shape.replace_range,
+            new_text: prefix.clone(),
+        }),
+        insert_text_format_snippet: false,
+        // Last: it is offered only when nothing else fits.
+        sort_text: Some("zzzz_create".to_owned()),
+        preselect: false,
+        deprecated: false,
+        resolve_detail: None,
+        resolve_documentation: None,
+        import: None,
+        additional_edits: vec![crate::dto::TextEditDto {
+            path: workspace.path_for_uri(uri),
+            range: TextRange::new(at, at),
+            replacement: text,
+        }],
+        retrigger: false,
+    })
+}
+
+/// The innermost package or library package whose declaration spans `line`.
+fn innermost_package(
+    nodes: &[sysml_query::syntax::SyntaxOutlineNode],
+    line: u32,
+) -> Option<sysml_query::syntax::SyntaxOutlineNode> {
+    use sysml_query::syntax::SyntaxOutlineKind;
+    nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                SyntaxOutlineKind::Package | SyntaxOutlineKind::LibraryPackage
+            ) && node.range.start_line <= line
+                && line <= node.range.end_line
+        })
+        .map(|node| innermost_package(&node.children, line).unwrap_or_else(|| node.clone()))
+        .next()
+}
+
+/// The kinds of element that may fill a type position: what types a usage of its keyword, or
+/// what a definition of it specializes; for a usage's `:>` or `redefines`, usages of its kind.
+/// `None` where no usage kind owns the keyword.
+pub fn slot_type_kinds(slot: &sysml_query::syntax::SyntaxTypeSlot) -> Option<Vec<ElementKind>> {
+    use sysml_query::resolved_slice::UsageKind;
+    use sysml_query::syntax::SyntaxTypeRelation as Relation;
+    let kind = UsageKind::from_keyword(slot.keyword)?;
+    match (slot.definition, slot.relation) {
+        (_, Relation::Typing) | (true, Relation::Specialization) => Some(
+            ElementKind::ALL
+                .iter()
+                .copied()
+                .filter(|candidate| kind.typed_by(*candidate))
+                .collect(),
+        ),
+        (false, _) => Some(vec![kind.usage_kind()]),
+        (true, Relation::Redefinition) => None,
+    }
+}
+
+/// The completion context at the end of `text_before`: the editor text up to the cursor, or the
+/// cursor's line up to it.
+pub fn detect_completion_context(text_before: &str) -> CompletionContext {
+    // A type position names the kinds that fill it, whatever modifiers or line breaks precede it.
+    if let Some(slot) = sysml_query::syntax::type_slot_before(text_before, text_before.len()) {
+        if let Some(expected_kinds) = slot_type_kinds(&slot) {
+            let (qualifier, prefix) = match slot.prefix.rsplit_once("::") {
+                Some((qualifier, prefix)) => {
+                    (Some(qualifier.trim().to_owned()), prefix.trim().to_owned())
+                }
+                None => (None, slot.prefix.to_owned()),
+            };
+            let creates = match (slot.definition, slot.relation) {
+                (_, sysml_query::syntax::SyntaxTypeRelation::Typing)
+                | (true, sysml_query::syntax::SyntaxTypeRelation::Specialization) => {
+                    sysml_query::resolved_slice::UsageKind::from_keyword(slot.keyword)
+                        .map(|kind| kind.keyword())
+                }
+                _ => None,
+            };
+            return CompletionContext::TypeReference {
+                prefix,
+                qualifier,
+                expected_kinds,
+                only_expected: true,
+                creates,
+            };
+        }
+    }
+    let line_prefix = text_before.rsplit('\n').next().unwrap_or(text_before);
     if let Some(keyword) = detect_trailing_keyword_modifier_context(line_prefix) {
         return CompletionContext::DeclarationModifier {
             prefix: String::new(),
@@ -213,6 +380,8 @@ pub fn detect_completion_context(line_prefix: &str) -> CompletionContext {
             prefix,
             qualifier,
             expected_kinds,
+            only_expected: false,
+            creates: None,
         };
     }
 
@@ -287,30 +456,22 @@ fn completion_token(trimmed_line_prefix: &str) -> (usize, &str) {
     (start, trimmed_line_prefix.get(start..).unwrap_or(""))
 }
 
+/// A `:` after a declaration the type-slot rule does not cover (`subject s :`) still asks for a
+/// type, of any definition kind.
 fn detect_type_reference_context(
     before_token: &str,
     raw_token: &str,
-) -> Option<(&'static [ElementKind], Option<String>, String)> {
+) -> Option<(Vec<ElementKind>, Option<String>, String)> {
     let before_trimmed = before_token.trim_end();
     if !before_trimmed.ends_with(':') || before_trimmed.ends_with("::") {
         return None;
     }
-
-    let declaration_prefix = before_trimmed.strip_suffix(':')?.trim_end();
-    let expected_kinds = match typed_declaration_keyword(declaration_prefix)? {
-        "part" => PART_TYPE_LOOKUP_KINDS,
-        "port" => PORT_TYPE_LOOKUP_KINDS,
-        "attribute" => ATTRIBUTE_TYPE_LOOKUP_KINDS,
-        _ => DEFAULT_TYPE_LOOKUP_KINDS,
-    };
-
     let (qualifier, prefix) = if let Some((qualifier, prefix)) = raw_token.rsplit_once("::") {
         (Some(qualifier.to_string()), prefix.to_string())
     } else {
         (None, raw_token.to_string())
     };
-
-    Some((expected_kinds, qualifier, prefix))
+    Some((DEFAULT_TYPE_LOOKUP_KINDS.to_vec(), qualifier, prefix))
 }
 
 fn detect_declaration_modifier_context(
@@ -347,13 +508,6 @@ fn declaration_keyword(prefix: &str) -> Option<&str> {
         "package" | "part" | "port" | "attribute" | "action" | "def"
     )
     .then_some(trimmed)
-}
-
-fn typed_declaration_keyword(prefix: &str) -> Option<&str> {
-    prefix
-        .split_whitespace()
-        .next()
-        .filter(|keyword| matches!(*keyword, "part" | "port" | "attribute"))
 }
 
 fn refine_completion_context(context: CompletionContext) -> CompletionContext {
@@ -425,6 +579,20 @@ fn collect_completion_candidates(
         *imports_truncated =
             collect_import_candidates(workspace, uri, context, edit_shape, &mut candidates);
     }
+    // A type position offers only what can fill it, and the namespaces a qualified name passes.
+    if let CompletionContext::TypeReference {
+        expected_kinds,
+        only_expected: true,
+        ..
+    } = context
+    {
+        candidates.retain(|candidate| {
+            candidate.element_kind.is_some_and(|kind| {
+                expected_kinds.contains(&kind)
+                    || matches!(kind, ElementKind::Package | ElementKind::LibraryPackage)
+            })
+        });
+    }
     rank_candidates_in_place(context, hints, &mut candidates);
     dedupe_completion_candidates(candidates)
 }
@@ -442,7 +610,8 @@ fn collect_import_candidates(
             prefix,
             qualifier: None,
             expected_kinds,
-        } => (prefix, expected_kinds),
+            ..
+        } => (prefix, expected_kinds.as_slice()),
         // Inline packages/comments can leave the line-prefix recovery in General. The canonical
         // query still requires an authored typing/specialization slot and owns its kind filter.
         CompletionContext::General { prefix } | CompletionContext::BodyStatement { prefix } => {
@@ -491,6 +660,7 @@ fn collect_import_candidates(
             element_kind: Some(choice.candidate.kind),
             tier: TIER_WORKSPACE_COMPATIBLE - i32::from(choice.candidate.library),
             score: 0,
+            source_rank: u8::from(choice.candidate.library),
             item: CompletionItemDto {
                 label: name.clone(),
                 kind: Some(element_kind_to_completion_kind(choice.candidate.kind)),
@@ -516,6 +686,8 @@ fn collect_import_candidates(
                     target_token: token.as_str().to_owned(),
                     position: choice.range.start,
                 }),
+                additional_edits: Vec::new(),
+                retrigger: false,
             },
         });
     }
@@ -650,9 +822,12 @@ fn snippet_candidate(
             resolve_detail: Some(detail),
             resolve_documentation: Some(documentation),
             import: None,
+            additional_edits: Vec::new(),
+            retrigger: false,
         },
         tier: TIER_CONTEXTUAL_SNIPPET,
         score: 0,
+        source_rank: 0,
     }
 }
 
@@ -691,9 +866,12 @@ fn collect_keyword_candidates(
                 resolve_detail: None,
                 resolve_documentation: None,
                 import: None,
+                additional_edits: Vec::new(),
+                retrigger: false,
             },
             tier: TIER_KEYWORD_FALLBACK,
             score: 0,
+            source_rank: 0,
         });
     }
 }
@@ -763,6 +941,19 @@ fn collect_symbol_candidates(
             continue;
         }
         let detail = Some(element_kind_label(member.kind()).to_string());
+        let source = member.source();
+        // A package in a type position is a step towards the type: it inserts `Package::` and
+        // completion opens again on its members.
+        let opens_package = matches!(context, CompletionContext::TypeReference { .. })
+            && matches!(
+                member.kind(),
+                ElementKind::Package | ElementKind::LibraryPackage
+            );
+        let inserted = if opens_package {
+            format!("{name}::")
+        } else {
+            name.clone()
+        };
         let documentation = Some(format!(
             "**{}**\n\nQualified name: `{}`",
             name,
@@ -770,10 +961,26 @@ fn collect_symbol_candidates(
         ));
         let label_details = Some(CompletionItemLabelDetailsDto {
             detail: Some(format!(" - {}", member.kind())),
-            description: member
-                .container_name()
-                .map(ToString::to_string)
-                .or_else(|| Some(member.declaring_document().to_string())),
+            description: Some(match (source, member.container_name()) {
+                (ElementSource::StandardLibrary, Some(owner)) => {
+                    format!("{owner} · standard library")
+                }
+                (ElementSource::StandardLibrary, None) => "standard library".to_owned(),
+                (ElementSource::Library, Some(owner)) => {
+                    format!(
+                        "{owner} · {}",
+                        library_label(workspace, member.declaring_document())
+                    )
+                }
+                (ElementSource::Library, None) => {
+                    library_label(workspace, member.declaring_document())
+                }
+                (_, Some(owner)) => owner.to_owned(),
+                (_, None) => {
+                    let document = member.declaring_document();
+                    document.rsplit('/').next().unwrap_or(document).to_owned()
+                }
+            }),
         });
         let kind = Some(element_kind_to_completion_kind(member.kind()));
         out.push(CompletionCandidate {
@@ -791,7 +998,7 @@ fn collect_symbol_candidates(
                 filter_text: Some(name.clone()),
                 text_edit: Some(CompletionTextEditDto {
                     range: edit_shape.replace_range,
-                    new_text: name.clone(),
+                    new_text: inserted,
                 }),
                 insert_text_format_snippet: false,
                 sort_text: None,
@@ -800,6 +1007,8 @@ fn collect_symbol_candidates(
                 resolve_detail: detail,
                 resolve_documentation: documentation,
                 import: None,
+                additional_edits: Vec::new(),
+                retrigger: opens_package,
             },
             tier: if qualifier.is_some() {
                 TIER_CONTEXT_COMPATIBLE_SAME_SCOPE
@@ -813,8 +1022,79 @@ fn collect_symbol_candidates(
                 TIER_GENERIC_SYMBOL
             },
             score: 0,
+            source_rank: match source {
+                ElementSource::Workspace => 0,
+                ElementSource::Library | ElementSource::External => 1,
+                ElementSource::StandardLibrary => 2,
+            },
         });
     }
+}
+
+/// Which library a library document belongs to, as completion names it: a managed library by its
+/// name, any other by the folder of its library root, else "library".
+fn library_label(workspace: &impl WorkspaceSnapshot, document: &str) -> String {
+    library_label_under(workspace.library_paths(), document)
+}
+
+/// [`library_label`] given the library roots.
+fn library_label_under(roots: &[Url], document: &str) -> String {
+    let Some(root) = roots
+        .iter()
+        .filter(|root| {
+            document
+                .strip_prefix(root.as_str().trim_end_matches('/'))
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|root| root.as_str().len())
+    else {
+        return "library".to_owned();
+    };
+    let segments = root
+        .path_segments()
+        .map(|segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // A managed library is installed at `.../kpar-libraries/<id>/versions/<version>`.
+    if let Some(at) = segments
+        .iter()
+        .position(|segment| *segment == "kpar-libraries")
+    {
+        return match segments.get(at + 1).copied() {
+            Some("domain") => "Elan8 domain".to_owned(),
+            Some("renderings") => "Spec42 renderings".to_owned(),
+            Some(id) => id.to_owned(),
+            None => "library".to_owned(),
+        };
+    }
+    segments
+        .last()
+        .map_or_else(|| "library".to_owned(), |folder| percent_decode(folder))
+}
+
+/// A path segment with its `%XX` escapes decoded, as a folder name reads.
+fn percent_decode(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if let Some(byte) = segment
+                .get(index + 1..index + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The editor icon for a published element kind.
@@ -1036,6 +1316,7 @@ fn rank_completion_candidates(mut candidates: Vec<CompletionCandidate>) -> Vec<C
             .tier
             .cmp(&left.tier)
             .then_with(|| right.score.cmp(&left.score))
+            .then_with(|| left.source_rank.cmp(&right.source_rank))
             .then_with(|| left.label.cmp(&right.label))
     });
 
@@ -1053,4 +1334,39 @@ fn rank_completion_candidates(mut candidates: Vec<CompletionCandidate>) -> Vec<C
             item
         })
         .collect()
+}
+
+#[cfg(test)]
+mod library_label_tests {
+    use super::library_label_under;
+    use url::Url;
+
+    #[test]
+    fn a_library_is_named_by_its_managed_id_or_its_folder() {
+        let roots = [
+            "file:///data/spec42/kpar-libraries/domain/versions/0.10.0",
+            "file:///data/spec42/kpar-libraries/renderings/versions/1.0.0",
+            "file:///work/libs/My%20Parts",
+        ]
+        .map(|root| Url::parse(root).unwrap());
+        let label = |document: &str| library_label_under(&roots, document);
+        assert_eq!(
+            label("file:///data/spec42/kpar-libraries/domain/versions/0.10.0/model/Elan8.sysml"),
+            "Elan8 domain"
+        );
+        assert_eq!(
+            label("file:///data/spec42/kpar-libraries/renderings/versions/1.0.0/Spec42ViewRenderings.sysml"),
+            "Spec42 renderings"
+        );
+        assert_eq!(
+            label("file:///work/libs/My%20Parts/Gears.sysml"),
+            "My Parts"
+        );
+        assert_eq!(label("file:///elsewhere/Other.sysml"), "library");
+        // A root names only the documents under it, not those of a folder sharing its prefix.
+        assert_eq!(
+            label("file:///work/libs/My%20Parts2/Gears.sysml"),
+            "library"
+        );
+    }
 }

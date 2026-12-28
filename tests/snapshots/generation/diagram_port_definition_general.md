@@ -29,7 +29,7 @@ package M {
 # SMG
 ~~~sexpr
 (semantic-model
-  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:a66ab910a77e1acc6c84515787788ab44f2cd162373316ee427e7fb199f54ac7") (admitted (standard-library 94)))
+  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:c446d951a7f99a1cc6f2cabee22379e55a924f0ff0c39713f8c5cf47178d1603") (admitted (standard-library 94)))
   (declarations
     (declaration (id (node (document "memory://snapshot/diagram_port_definition_general.md") (qualified-name "M"))) (kind package) (membership (kind owning) (visibility default)))
     (declaration (id (node (document "memory://snapshot/diagram_port_definition_general.md") (qualified-name "M::P"))) (kind port-def) (membership (kind owning) (visibility default)))
@@ -113,8 +113,8 @@ package M {
 ## diagram.json
 ~~~json
 {
-  "schemaVersion": 12,
-  "modelDigest": "blake3:bd3883e1d2e74a04fc29a11a615f4443cc1c023f8d2725036e2ba8f15a3d5a5d",
+  "schemaVersion": 15,
+  "modelDigest": "blake3:7aec49d4354953dd3419b0bb70feba2a514ad7c637d04f836020052d10d8eaa3",
   "documents": [
     {
       "uri": "memory://snapshot/diagram_port_definition_general.md",
@@ -122,15 +122,6 @@ package M {
     }
   ],
   "sources": [
-    {
-      "document": 0,
-      "range": [
-        1,
-        4,
-        1,
-        15
-      ]
-    },
     {
       "document": 0,
       "range": [
@@ -160,43 +151,20 @@ package M {
       "document": 0,
       "kind": "qualified-name",
       "qualifiedName": "M::g"
-    },
-    {
-      "kind": "source-anchor",
-      "metaclass": "ConjugatedPortDefinition",
-      "ownerQualifiedName": "M::P",
-      "source": 0,
-      "sourceDomain": "workspace"
-    },
-    {
-      "kind": "relationship",
-      "ordinal": 0,
-      "relationshipKind": "containment",
-      "source": 0
     }
   ],
   "selectedView": {
     "reference": 1,
     "kind": "general-view",
     "name": "g",
-    "source": 2
+    "source": 1
   },
   "completeness": {
     "status": "complete",
     "reasons": []
   },
   "projection": {
-    "edges": [
-      {
-        "kind": "containment",
-        "navigation": 0,
-        "origin": 1,
-        "provenance": "authored",
-        "reference": 3,
-        "source": 0,
-        "target": 1
-      }
-    ],
+    "edges": [],
     "exposedRoots": [
       0
     ],
@@ -219,25 +187,6 @@ package M {
         "owner": null,
         "presentationKey": "p:feaf1ddf3327cc57d0886a2ae69581f175a277917681218546047e777fca7de6",
         "reference": 0,
-        "source": 1,
-        "stateSubaction": null,
-        "successionGuard": null,
-        "typing": {
-          "status": "absent"
-        }
-      },
-      {
-        "compartments": [],
-        "conjugated": false,
-        "direction": null,
-        "featureDirection": null,
-        "metaclass": "ConjugatedPortDefinition",
-        "multiplicity": null,
-        "name": "~P",
-        "notationRole": "definition",
-        "owner": 0,
-        "presentationKey": "p:e61e6db2411330b165be61348f8573c45777e0bfdc5daba02af17e4b394854a4",
-        "reference": 2,
         "source": 0,
         "stateSubaction": null,
         "successionGuard": null,

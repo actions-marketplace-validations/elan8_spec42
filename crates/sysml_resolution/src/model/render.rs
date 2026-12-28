@@ -148,21 +148,32 @@ pub(crate) fn write_expressions(
             output.write_str(") (element ")?;
             write_node_identity(model, element, output)?;
             match result {
-                crate::index::resolved_expressions::ContextualExpressionResult::Resolved(row) => {
+                crate::index::resolved_expressions::ContextualExpressionResult::Resolved(tree) => {
+                    let row = model
+                        .resolved_expressions
+                        .contextual_tree(*origin, tree)
+                        .ok_or(fmt::Error)?;
                     output.write_str(") (effective-element ")?;
                     write_node_identity(model, contextual.effective, output)?;
                     output.write_str(") (authored-element ")?;
                     write_node_identity(model, *origin, output)?;
                     write!(output, ") (outcome {})", row.outcome.as_str())?;
-                    write_result_typing(model, &row.result_typing, output)?;
-                    write!(output, " (evaluation {})", contextual.evaluation.as_str())?;
-                    if let Some(value) = contextual.evaluation.value() {
+                    write_result_typing(model, row.result_typing, output)?;
+                    write!(output, " (evaluation {})", contextual.evaluation().as_str())?;
+                    if let Some(value) = contextual.evaluation().value() {
                         output.write_char(' ')?;
                         write_evaluated_scalar(value, output)?;
                     }
+                    write_unbound_inputs(
+                        model,
+                        contextual.unbound_inputs().iter().map(|input| {
+                            (model.storage.symbol(input.authored), Some(input.feature))
+                        }),
+                        output,
+                    )?;
                     if let Some(root) = row.root {
                         output.write_char(' ')?;
-                        write_resolved_expression_node(model, &row.nodes, root, output)?;
+                        write_resolved_expression_node(model, row.nodes, root, output)?;
                     }
                 }
                 crate::index::resolved_expressions::ContextualExpressionResult::Unresolved => {
@@ -366,10 +377,11 @@ pub(crate) fn write_metadata_annotations(
     writeln!(output, "(metadata-annotations")?;
     for index in canonical_declaration_indices(model) {
         let element = DeclarationId(index as u32);
-        for record in model.storage.metadata_annotations.iter().filter(|record| {
-            let about = model.metadata_annotation_about_references(record.annotation);
-            model.metadata_annotation_binds_to(record, &about, element)
-        }) {
+        for record in model
+            .metadata_annotation_index()
+            .bound_to(element)
+            .filter_map(|position| model.storage.metadata_annotations.get(position))
+        {
             write!(output, "  (annotation (element ")?;
             write_node_identity(model, element, output)?;
             write!(
@@ -573,6 +585,16 @@ pub(crate) fn write_projection(
                         output.write_char(' ')?;
                         write_evaluated_scalar(value, output)?;
                     }
+                    write_unbound_inputs(
+                        model,
+                        contextual.unbound_inputs.iter().map(|input| {
+                            (
+                                model.text(input.authored),
+                                model.declaration_of(input.feature),
+                            )
+                        }),
+                        output,
+                    )?;
                 }
                 crate::ContextualEvaluationOutcome::Unresolved => {
                     output.write_str(" (status unresolved)")?
@@ -631,7 +653,7 @@ pub(crate) fn write_connections(
     model: &ResolvedSemanticModel,
     output: &mut dyn fmt::Write,
 ) -> fmt::Result {
-    use crate::model::query::connector_kind;
+    use crate::model::query::{connector_kind, ends::ConnectorEndSource};
 
     fn write_end_reference(
         model: &ResolvedSemanticModel,
@@ -699,19 +721,6 @@ pub(crate) fn write_connections(
         }
     }
 
-    fn is_end_reference(model: &ResolvedSemanticModel, reference_id: AuthoredReferenceId) -> bool {
-        model
-            .storage
-            .references
-            .get(reference_id.index())
-            .is_some_and(|reference| {
-                matches!(
-                    reference.kind,
-                    ReferenceKind::ConnectorEnd | ReferenceKind::MemberAccessOperand
-                )
-            })
-    }
-
     writeln!(output, "(connections")?;
     for index in canonical_declaration_indices(model) {
         let connector = DeclarationId(index as u32);
@@ -777,54 +786,27 @@ pub(crate) fn write_connections(
             Ok(())
         }
 
-        // Connected ends (bare on the connector, or on a named child), in authored reference order.
-        let mut connected: Vec<(usize, Option<DeclarationId>, AuthoredReferenceId)> = Vec::new();
-        for reference_id in model.outgoing_reference_ids(connector) {
-            if is_end_reference(model, *reference_id) {
-                connected.push((reference_id.index(), None, *reference_id));
-            }
-        }
-        let mut unconnected: Vec<DeclarationId> = Vec::new();
-        for child in model.child_declarations(connector) {
-            if model
-                .storage
-                .declaration_facts(*child)
-                .and_then(|facts| facts.positional_end)
-                .is_none()
-            {
-                continue;
-            }
-            match model
-                .outgoing_reference_ids(*child)
-                .iter()
-                .copied()
-                .find(|id| is_end_reference(model, *id))
-            {
-                Some(reference_id) => {
-                    connected.push((reference_id.index(), Some(*child), reference_id))
-                }
-                None => unconnected.push(*child),
-            }
-        }
-        connected.sort_by_key(|(position, _, _)| *position);
-        for (_, child, reference_id) in connected {
-            match child {
-                Some(child) => {
-                    write_named_end_head(model, child, output)?;
+        for end in model.connector_end_sources(connector) {
+            match end {
+                ConnectorEndSource::Declared {
+                    declaration,
+                    reference,
+                } => {
+                    write_named_end_head(model, declaration, output)?;
                     output.write_char(' ')?;
-                    write_end_reference(model, reference_id, output)?;
+                    if let Some(reference) = reference {
+                        write_end_reference(model, reference, output)?;
+                    } else {
+                        output.write_str("unconnected")?;
+                    }
                     output.write_char(')')?;
                 }
-                None => {
+                ConnectorEndSource::Bare(reference) => {
                     output.write_str(" (end bare ")?;
-                    write_end_reference(model, reference_id, output)?;
+                    write_end_reference(model, reference, output)?;
                     output.write_char(')')?;
                 }
             }
-        }
-        for child in unconnected {
-            write_named_end_head(model, child, output)?;
-            output.write_str(" unconnected)")?;
         }
         writeln!(output, ")")?;
     }
@@ -1002,6 +984,7 @@ pub(crate) fn specialization_scope(scope: types::ScopeBits) -> &'static str {
 pub(crate) fn write_diagnostics(
     model: &ResolvedSemanticModel,
     output: &mut dyn fmt::Write,
+    include_messages: bool,
 ) -> fmt::Result {
     // The publication groups diagnostics by document in this same canonical order, so one cursor
     // walks them. A document with none still prints its empty group: "this document reported
@@ -1017,7 +1000,7 @@ pub(crate) fn write_diagnostics(
             if diagnostic.location.document != document.identity {
                 break;
             }
-            write_diagnostic(diagnostic, output)?;
+            write_diagnostic(diagnostic, output, include_messages)?;
             next += 1;
         }
         writeln!(output, "    )\n  )")?;
@@ -1025,9 +1008,10 @@ pub(crate) fn write_diagnostics(
     write!(output, ")")
 }
 
-pub(crate) fn write_diagnostic(
+fn write_diagnostic(
     diagnostic: &Diagnostic,
     output: &mut dyn fmt::Write,
+    include_messages: bool,
 ) -> fmt::Result {
     let range = diagnostic.location.range;
     writeln!(output, "      (diagnostic")?;
@@ -1040,6 +1024,11 @@ pub(crate) fn write_diagnostic(
     write_quoted(output, diagnostic.code.as_str())?;
     writeln!(output, ")")?;
     writeln!(output, "        (source {:?})", diagnostic.origin.as_str())?;
+    if include_messages {
+        write!(output, "        (message ")?;
+        write_quoted(output, diagnostic.message())?;
+        writeln!(output, ")")?;
+    }
     writeln!(
         output,
         "        (range (start {} {}) (end {} {}))",
@@ -1286,7 +1275,7 @@ pub(crate) fn write_declaration_facts(
         && facts.cross_multiplicity.is_none()
         && facts.succession_end_multiplicities.is_none()
         && facts.positional_end.is_none()
-        && facts.cross_feature_projection.is_none()
+        && facts.rare().cross_feature_projection.is_none()
         && facts.expression_result.is_none()
         && facts.trigger_kind.is_none()
         && !facts.is_individual_multiplicity
@@ -1359,7 +1348,7 @@ pub(crate) fn write_declaration_facts(
     if let Some(position) = facts.positional_end {
         write!(output, " (positional-end {position})")?;
     }
-    if let Some(projection) = facts.cross_feature_projection {
+    if let Some(projection) = facts.rare().cross_feature_projection {
         output.write_str(" (cross-feature-projection (cross-feature ")?;
         write_node_identity(model, projection.cross_feature, output)?;
         output.write_str(") (owned-cross-feature ")?;
@@ -2144,6 +2133,21 @@ pub(crate) fn write_reference_path(
     output.write_char('"')
 }
 
+fn write_unbound_inputs<'a>(
+    model: &ResolvedSemanticModel,
+    inputs: impl Iterator<Item = (Option<&'a str>, Option<DeclarationId>)>,
+    output: &mut dyn fmt::Write,
+) -> fmt::Result {
+    for (authored, feature) in inputs {
+        output.write_str(" (unbound-input (authored ")?;
+        write_quoted(output, authored.ok_or(fmt::Error)?)?;
+        output.write_str(") (feature ")?;
+        write_node_identity(model, feature.ok_or(fmt::Error)?, output)?;
+        output.write_str("))")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_quoted(output: &mut dyn fmt::Write, value: &str) -> fmt::Result {
     output.write_char('"')?;
     write_escaped(output, value)?;
@@ -2588,6 +2592,63 @@ pub(crate) fn relationship_kind(kind: ReferenceKind) -> Option<&'static str> {
     }
 }
 
+/// Canonical binding occurrence paths, opt-in snapshot projection.
+pub(crate) fn write_binding_paths_only(
+    model: &ResolvedSemanticModel,
+    output: &mut dyn fmt::Write,
+) -> fmt::Result {
+    fn target(
+        model: &ResolvedSemanticModel,
+        value: &crate::inspection::RelationshipTarget,
+        output: &mut dyn fmt::Write,
+    ) -> fmt::Result {
+        use crate::inspection::RelationshipTarget;
+        match value {
+            RelationshipTarget::Resolved(symbol) => match model.declaration_of(*symbol) {
+                Some(id) => write_node_identity(model, id, output),
+                None => output.write_str("unresolved"),
+            },
+            RelationshipTarget::Unresolved => output.write_str("unresolved"),
+            RelationshipTarget::Unsupported => output.write_str("unsupported"),
+            RelationshipTarget::Ambiguous(values) => {
+                output.write_str("(ambiguous")?;
+                for value in values {
+                    output.write_char(' ')?;
+                    target(model, &RelationshipTarget::Resolved(*value), output)?;
+                }
+                output.write_char(')')
+            }
+        }
+    }
+    writeln!(output, "(binding-paths")?;
+    match model.binding_connectors().answer {
+        crate::QueryAnswer::Resolved(bindings) => {
+            for binding in bindings.iter() {
+                output.write_str("  (binding ")?;
+                target(
+                    model,
+                    &crate::inspection::RelationshipTarget::Resolved(binding.identity),
+                    output,
+                )?;
+                for (name, path) in [
+                    ("source", &binding.source_path),
+                    ("target", &binding.target_path),
+                ] {
+                    write!(output, " ({name}")?;
+                    for hop in path.iter() {
+                        output.write_char(' ')?;
+                        target(model, hop, output)?;
+                    }
+                    output.write_char(')')?;
+                }
+                writeln!(output, ")")?;
+            }
+        }
+        other => writeln!(output, "  (outcome {other:?})")?,
+    }
+    writeln!(output, ")")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2629,6 +2690,7 @@ mod tests {
             sysml_contract::StandardLibraryAvailability::Unavailable,
             None,
             &[],
+            crate::pipeline::schedule::BuildSchedule::Sequential,
             crate::pipeline::BuildControls::default(),
         )
         .unwrap();

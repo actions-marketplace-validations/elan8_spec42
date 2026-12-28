@@ -1,8 +1,8 @@
 # SysML/KerML textual syntax coverage (generated)
 
-Source: `https://github.com/Systems-Modeling/SysML-v2-Release` release `2026-04`, parser `2f284494414f2c27e092ee99a4670c2f4828e6f0`.
+Source: `https://github.com/Systems-Modeling/SysML-v2-Release` release `2026-05`, parser `7f0befa4ada906562de3dd3425561e202222a4f3`.
 
-Productions: **640** (SysML 350, KerML 290); supported: **40**; recovered: **0**; unsupported: **0**; untested: **600**.
+Productions: **641** (SysML 351, KerML 290); supported: **40**; recovered: **0**; unsupported: **0**; untested: **601**.
 
 Status is Spec42's verified compiler/LSP coverage of the pinned textual BNF, not the parser's L1 classification map. Untested means the production is known in the pin but has no executable accept/reject example in this inventory yet.
 
@@ -135,6 +135,7 @@ Status is Spec42's verified compiler/LSP coverage of the pinned textual BNF, not
 | SysML | `FeatureTyping` | untested | — |  |
 | SysML | `FeatureValue` | untested | — |  |
 | SysML | `FilterPackage` | untested | — |  |
+| SysML | `FilterPackageImport` | untested | — |  |
 | SysML | `FilterPackageMember` | untested | — |  |
 | SysML | `FlowDeclaration` | untested | — |  |
 | SysML | `FlowDefinition` | untested | — |  |

@@ -52,7 +52,8 @@ describe("canonical sequence limitation presentation", () => {
   it("keeps accessible details available for nonempty and empty products, and clears stale details", async () => {
     document.body.innerHTML = `
       <select id="view-select"></select><span id="status"></span><span id="view-kind"></span>
-      <aside id="limitations" hidden></aside><main id="diagram"></main>`;
+      <aside id="limitations" hidden></aside><main id="diagram"></main>
+      <button id="edit-name" hidden></button><button id="edit-short-name" hidden></button><button id="edit-documentation" hidden></button><button id="edit-value" hidden></button><button id="edit-add-row" hidden></button><button id="edit-delete" hidden></button><dialog id="table-edit-editor"><form id="table-edit-form"><strong id="table-edit-title"></strong><textarea id="table-edit-text"></textarea><div id="table-edit-error"></div><button id="table-edit-cancel" type="button"></button><button id="table-edit-save" type="submit"></button></form></dialog>`;
     const postMessage = vi.fn();
     vi.stubGlobal("acquireVsCodeApi", () => ({ postMessage }));
     await import("../../src/diagram/diagramWebview");
@@ -81,10 +82,10 @@ describe("canonical sequence limitation presentation", () => {
     send(fixture("diagram_sequence_unsupported_details"));
     await vi.waitFor(() => expect(document.querySelector("#limitations code")!.textContent).toBe("unsupported-syntax"));
     const diagnosticLink = document.querySelector<HTMLButtonElement>("#limitations li button")!;
-    expect(diagnosticLink.textContent).toContain("unsupported_state_definition_member");
+    expect(diagnosticLink.textContent).toContain("unsupported_attribute_member");
     diagnosticLink.click();
     expect(postMessage).toHaveBeenCalledWith({ type: "openSource", target: {
-      uri: "memory://snapshot/diagram_sequence_unsupported_details.md", startLine: 16, startCharacter: 24, endLine: 16, endCharacter: 51,
+      uri: "memory://snapshot/diagram_sequence_unsupported_details.md", startLine: 16, startCharacter: 38, endLine: 16, endCharacter: 63,
     } });
 
     document.querySelector<HTMLDetailsElement>("details")!.open = true;

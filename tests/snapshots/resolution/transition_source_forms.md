@@ -24,12 +24,6 @@ package Sources {
 (fixture-diagnostics
   (document "memory://snapshot/transition_source_forms.md"
     (diagnostics
-      (diagnostic
-        (severity information)
-        (code "missing_initial_state")
-        (source "semantic")
-        (range (start 1 4) (end 8 5))
-      )
     )
   )
 )
@@ -39,12 +33,6 @@ package Sources {
 (fixture-diagnostics
   (document "memory://snapshot/transition_source_forms.md"
     (diagnostics
-      (diagnostic
-        (severity information)
-        (code "missing_initial_state")
-        (source "semantic")
-        (range (start 1 4) (end 8 5))
-      )
     )
   )
 )
@@ -52,7 +40,7 @@ package Sources {
 # SMG
 ~~~sexpr
 (semantic-model
-  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:1bd27f84e3a8487ad9b1392349fde03fd8af1f26612191347c6156ab54ef9a83") (admitted (standard-library 94)))
+  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:def0e7072ce0abca64bfdb4cdfc6cbf946adcc9bf0ccbd09d5956193539cc05a") (admitted (standard-library 94)))
   (declarations
     (declaration (id (node (document "memory://snapshot/transition_source_forms.md") (qualified-name "Sources"))) (kind package) (membership (kind owning) (visibility default)))
     (declaration (id (node (document "memory://snapshot/transition_source_forms.md") (qualified-name "Sources::Go"))) (kind attribute-def) (membership (kind owning) (visibility default)))

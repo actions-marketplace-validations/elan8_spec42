@@ -17,6 +17,7 @@ use crate::model::AuthoredReferenceId;
 use crate::model::DeclarationId;
 use crate::model::MembershipKind;
 use crate::model::ReferenceKind;
+use crate::resolve::components::visit_components_targets_first;
 use crate::resolve::effective_types::derive_effective_types;
 pub(crate) use crate::resolve::effective_types::EffectiveTypeSource;
 use crate::resolve::implied::{resolve_library_specialization_anchor, LibrarySpecializationAnchor};
@@ -102,15 +103,17 @@ pub(crate) enum FactProvenance {
 /// The same shape the element-fact index uses: a per-declaration question reads one slice instead
 /// of scanning a whole table.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Rows<T> {
-    pub(crate) ranges: Box<[(u32, u32)]>,
+    /// `starts[i]..starts[i + 1]` is declaration `i`'s row; empty when no rows were built.
+    pub(crate) starts: Box<[u32]>,
     pub(crate) entries: Box<[T]>,
 }
 
 impl<T> Default for Rows<T> {
     fn default() -> Self {
         Self {
-            ranges: Box::default(),
+            starts: Box::default(),
             entries: Box::default(),
         }
     }
@@ -122,11 +125,11 @@ impl<T: Ord> Rows<T> {
     fn build(count: usize, mut pairs: Vec<(DeclarationId, T)>) -> Result<Self, ResolutionError> {
         pairs.sort();
         pairs.dedup();
-        let mut ranges = Vec::with_capacity(count);
+        let mut starts = Vec::with_capacity(count.saturating_add(1));
         let mut entries = Vec::with_capacity(pairs.len());
         let mut remaining = pairs.into_iter().peekable();
         for index in 0..count {
-            let start = u32::try_from(entries.len()).map_err(|_| ResolutionError::Capacity)?;
+            starts.push(u32::try_from(entries.len()).map_err(|_| ResolutionError::Capacity)?);
             while remaining
                 .peek()
                 .is_some_and(|(owner, _)| owner.index() == index)
@@ -134,26 +137,22 @@ impl<T: Ord> Rows<T> {
                 let (_, entry) = remaining.next().ok_or(ResolutionError::InvalidStorage)?;
                 entries.push(entry);
             }
-            let end = u32::try_from(entries.len()).map_err(|_| ResolutionError::Capacity)?;
-            ranges.push((start, end));
         }
+        starts.push(u32::try_from(entries.len()).map_err(|_| ResolutionError::Capacity)?);
         // A pair whose owner is outside the declaration domain would otherwise be dropped without
         // a trace, leaving a fact that exists but can never be read.
         if remaining.next().is_some() {
             return Err(ResolutionError::InvalidStorage);
         }
         Ok(Self {
-            ranges: ranges.into_boxed_slice(),
+            starts: starts.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
         })
     }
 
     fn row(&self, declaration: DeclarationId) -> &[T] {
-        let Some(&(start, end)) = self.ranges.get(declaration.index()) else {
-            return &[];
-        };
-        self.entries
-            .get(start as usize..end as usize)
+        crate::resolve::names::row_bounds(&self.starts, declaration.index())
+            .and_then(|row| self.entries.get(row))
             .unwrap_or_default()
     }
 }
@@ -165,9 +164,10 @@ impl<T: Ord> Rows<T> {
 /// is what lets a cyclic declaration be reported as cyclic instead of as conforming to itself
 /// through its cycle.
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct SpecializationClosure {
-    /// Contiguous range into `ancestors` per declaration, indexed by declaration ordinal.
-    pub(crate) ranges: Box<[(u32, u32)]>,
+    /// `starts[i]..starts[i + 1]` is declaration `i`'s range into `ancestors`.
+    pub(crate) starts: Box<[u32]>,
     /// `(ancestor, scopes)` sorted by ancestor within each declaration's range, so a conformance
     /// question is a binary search rather than a scan.
     pub(crate) ancestors: Box<[(DeclarationId, u8)]>,
@@ -231,12 +231,12 @@ impl SpecializationClosure {
         };
         let invalid_closed_cycle = closed_cycles_without_anything(&direct, &closure, anything)?;
 
-        let mut ranges = Vec::with_capacity(count);
+        let mut starts = Vec::with_capacity(count.saturating_add(1));
         let mut ancestors = Vec::new();
         let mut cyclic = vec![false; count];
         for (index, entry) in closure.into_iter().enumerate() {
             let id = DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
-            let start = u32::try_from(ancestors.len()).map_err(|_| ResolutionError::Capacity)?;
+            starts.push(u32::try_from(ancestors.len()).map_err(|_| ResolutionError::Capacity)?);
             for (ancestor, scopes) in entry {
                 if ancestor == id {
                     cyclic[index] = true;
@@ -244,12 +244,11 @@ impl SpecializationClosure {
                 }
                 ancestors.push((ancestor, scopes));
             }
-            let end = u32::try_from(ancestors.len()).map_err(|_| ResolutionError::Capacity)?;
-            ranges.push((start, end));
         }
+        starts.push(u32::try_from(ancestors.len()).map_err(|_| ResolutionError::Capacity)?);
 
         Ok(Self {
-            ranges: ranges.into_boxed_slice(),
+            starts: starts.into_boxed_slice(),
             ancestors: ancestors.into_boxed_slice(),
             cyclic: cyclic.into_boxed_slice(),
             invalid_closed_cycle,
@@ -312,17 +311,15 @@ impl SpecializationClosure {
     }
 
     pub(crate) fn entries(&self, declaration: DeclarationId) -> &[(DeclarationId, u8)] {
-        let Some(&(start, end)) = self.ranges.get(declaration.index()) else {
-            return &[];
-        };
-        self.ancestors
-            .get(start as usize..end as usize)
+        crate::resolve::names::row_bounds(&self.starts, declaration.index())
+            .and_then(|row| self.ancestors.get(row))
             .unwrap_or_default()
     }
 }
 
 /// Every published type fact of one publication.
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct TypeIndex {
     pub(crate) specialization: SpecializationClosure,
     /// Resolved `FeatureTyping` targets per feature, with provenance.
@@ -400,6 +397,7 @@ pub(crate) struct TypeIndex {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 struct BinaryLinkAnchor(LibrarySpecializationAnchor);
 
 impl Default for BinaryLinkAnchor {
@@ -409,6 +407,7 @@ impl Default for BinaryLinkAnchor {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 struct UsageTimeVariationAnchors {
     occurrence: LibrarySpecializationAnchor,
     self_link: LibrarySpecializationAnchor,
@@ -448,6 +447,118 @@ pub(crate) enum SetOperator {
 }
 
 impl TypeIndex {
+    /// This index after `resolution` gained implied TypeFeaturing relationships and nothing else.
+    ///
+    /// TypeFeaturing is not a specialization, so it reaches neither the closure nor effective
+    /// typing nor end features: `featuring` is the only fact it can change.
+    pub(crate) fn with_settled_featuring(
+        self,
+        storage: &SemanticModelStorage,
+        resolution: &ResolutionResults,
+    ) -> Result<Self, ResolutionError> {
+        Ok(Self {
+            featuring: Self::derive_featuring(storage, resolution)?,
+            ..self
+        })
+    }
+
+    fn derive_featuring(
+        storage: &SemanticModelStorage,
+        resolution: &ResolutionResults,
+    ) -> Result<Rows<(DeclarationId, FactProvenance)>, ResolutionError> {
+        let count = storage.declarations.len();
+        let mut direct_featuring = Vec::new();
+        let mut chaining = Vec::new();
+        let mut edge = |source: DeclarationId,
+                        target: DeclarationId,
+                        kind: ReferenceKind,
+                        provenance: FactProvenance| match kind {
+            ReferenceKind::TypeFeaturing => direct_featuring.push((source, (target, provenance))),
+            ReferenceKind::FeatureChaining => chaining.push((source, (target, provenance))),
+            _ => {}
+        };
+        for (index, reference) in storage.references.iter().enumerate() {
+            let id =
+                AuthoredReferenceId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
+            if let Some(ResolutionStatus::Resolved(target)) = resolution.outcome(id) {
+                edge(
+                    reference.source,
+                    target,
+                    reference.kind,
+                    FactProvenance::Authored,
+                );
+            }
+        }
+        for relationship in resolution.implied_relationships.iter() {
+            edge(
+                relationship.source,
+                relationship.target,
+                relationship.kind,
+                FactProvenance::Implied,
+            );
+        }
+        let direct_featuring = Rows::build(count, direct_featuring)?;
+        let chaining = Rows::build(count, chaining)?;
+
+        // `deriveFeatureFeaturingType` is an owner-side fixed point over canonical facts: direct
+        // TypeFeaturing targets are retained with their provenance, while a chaining feature
+        // contributes the already-derived featuring types of its first/only resolved target. Each
+        // pass reads only the prior vector and applies its changes after the pass completes, so
+        // traversal order cannot affect the answer. A path adds at most one declaration per hop;
+        // `count` passes therefore cover every simple path, including cycles with a reachable
+        // direct fact.
+        let mut featuring_rows = Vec::with_capacity(count);
+        for index in 0..count {
+            let declaration =
+                DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
+            featuring_rows.push(
+                direct_featuring
+                    .row(declaration)
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>(),
+            );
+        }
+        let mut chained = Vec::new();
+        for index in 0..count {
+            let source = DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
+            if !chaining.row(source).is_empty() {
+                chained.push(source);
+            }
+        }
+        for _ in 0..count {
+            let mut updates = Vec::new();
+            for source in chained.iter().copied() {
+                let mut next_row = featuring_rows[source.index()].clone();
+                for (target, _) in chaining.row(source) {
+                    let Some(target_row) = featuring_rows.get(target.index()) else {
+                        return Err(ResolutionError::InvalidStorage);
+                    };
+                    next_row.extend(
+                        target_row
+                            .iter()
+                            .map(|(featuring, _)| (*featuring, FactProvenance::Implied)),
+                    );
+                }
+                if next_row != featuring_rows[source.index()] {
+                    updates.push((source, next_row));
+                }
+            }
+            if updates.is_empty() {
+                break;
+            }
+            for (source, next_row) in updates {
+                featuring_rows[source.index()] = next_row;
+            }
+        }
+        let mut featuring = Vec::new();
+        for (index, targets) in featuring_rows.into_iter().enumerate() {
+            let source = DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
+            featuring.extend(targets.into_iter().map(|target| (source, target)));
+        }
+        Rows::build(count, featuring)
+    }
+
     pub(crate) fn build(
         storage: &SemanticModelStorage,
         resolution: &ResolutionResults,
@@ -456,8 +567,6 @@ impl TypeIndex {
         let specialization = SpecializationClosure::build(storage, resolution)?;
 
         let mut direct_types = Vec::new();
-        let mut direct_featuring = Vec::new();
-        let mut chaining = Vec::new();
         let mut supertypes = Vec::new();
         let mut ordered_edges = Vec::new();
         let mut subtypes = Vec::new();
@@ -472,12 +581,6 @@ impl TypeIndex {
             }
             if kind == ReferenceKind::FeatureTyping {
                 direct_types.push((source, (target, provenance)));
-            }
-            if kind == ReferenceKind::TypeFeaturing {
-                direct_featuring.push((source, (target, provenance)));
-            }
-            if kind == ReferenceKind::FeatureChaining {
-                chaining.push((source, (target, provenance)));
             }
         };
 
@@ -503,8 +606,6 @@ impl TypeIndex {
         }
 
         let direct_types = Rows::build(count, direct_types)?;
-        let direct_featuring = Rows::build(count, direct_featuring)?;
-        let chaining = Rows::build(count, chaining)?;
         let supertypes = Rows::build(count, supertypes)?;
         let ordered_generals =
             crate::resolve::end_features::ordered_direct_generals(count, ordered_edges)?
@@ -584,51 +685,7 @@ impl TypeIndex {
             }
         }
 
-        // `deriveFeatureFeaturingType` is an owner-side fixed point over canonical facts: direct
-        // TypeFeaturing targets are retained with their provenance, while a chaining feature
-        // contributes the already-derived featuring types of its first/only resolved target. Each
-        // pass reads a complete prior vector and publishes a new one, so traversal order cannot
-        // affect the answer. A path adds at most one declaration per hop; `count` passes therefore
-        // cover every simple path, including cycles with a reachable direct fact.
-        let mut featuring_rows = Vec::with_capacity(count);
-        for index in 0..count {
-            let declaration =
-                DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
-            featuring_rows.push(
-                direct_featuring
-                    .row(declaration)
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>(),
-            );
-        }
-        for _ in 0..count {
-            let mut next = featuring_rows.clone();
-            for (index, next_row) in next.iter_mut().enumerate() {
-                let source =
-                    DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
-                for (target, _) in chaining.row(source) {
-                    let Some(target_row) = featuring_rows.get(target.index()) else {
-                        return Err(ResolutionError::InvalidStorage);
-                    };
-                    next_row.extend(
-                        target_row
-                            .iter()
-                            .map(|(featuring, _)| (*featuring, FactProvenance::Implied)),
-                    );
-                }
-            }
-            if next == featuring_rows {
-                break;
-            }
-            featuring_rows = next;
-        }
-        let mut featuring = Vec::new();
-        for (index, targets) in featuring_rows.into_iter().enumerate() {
-            let source = DeclarationId::from_index(index).map_err(|_| ResolutionError::Capacity)?;
-            featuring.extend(targets.into_iter().map(|target| (source, target)));
-        }
-        let featuring = Rows::build(count, featuring)?;
+        let featuring = Self::derive_featuring(storage, resolution)?;
         let mut variable_featuring_requires_snapshots = vec![false; count];
         for membership in storage.memberships.iter() {
             if membership.kind != MembershipKind::Feature {
@@ -1105,67 +1162,60 @@ fn closed_cycles_without_anything(
 
 /// Saturates the direct edges into their transitive closure.
 ///
-/// A bounded fixed point over the immutable previous-pass state, mirroring the ancestor closure
-/// the resolver already builds for inherited names: each pass reads the previous complete closure
-/// and writes a separate next buffer, swapped only at the pass barrier, so no pass observes its
-/// own partial results. Each pass only ever adds pairs, and the pair set is bounded by
-/// `declarations^2`, so the loop reaches a fixed point well inside `declarations + 1` passes even
-/// when the input contains a specialization cycle.
-///
-/// A path's scopes are the intersection of its edges' scopes, so a pair already present under a
-/// wider scope can still gain a narrower one on a later pass; the loop therefore continues while
-/// scope bits change, not only while pairs appear.
-///
-/// Rows are sorted vectors rather than maps, and each pass rebuilds the next row from scratch
-/// rather than copying the previous one forward. Carrying a per-declaration map across passes cost
-/// a deep clone of every ancestor set on every pass -- for the standard library that was the
-/// single most expensive step of the whole publication barrier.
+/// A path's scopes are the intersection of its edges' scopes, and an entry carries the union over
+/// every path that reaches it. Strongly connected components are visited after every component
+/// they reach, so the rows a component reads outside itself are already final: an acyclic
+/// declaration is computed once, and a cycle is iterated to its least fixed point within the
+/// component.
 pub(crate) fn saturate(
     direct: &[Vec<(DeclarationId, u8)>],
     count: usize,
 ) -> Result<Vec<Vec<(DeclarationId, u8)>>, ResolutionError> {
-    let mut closure = direct.to_vec();
-    // Each pass is a Jacobi step `closure'[i] = direct[i] + closure[parents of i]`. A row whose
-    // parents' rows did not change in the previous pass would recompute to exactly its current
-    // value, so only rows with a changed parent are recomputed; updates are committed after the
-    // pass, keeping every pass identical to the full step and the result the same fixed point.
-    let mut changed = vec![true; count];
+    if direct.len() != count
+        || direct
+            .iter()
+            .flatten()
+            .any(|(parent, _)| parent.index() >= count)
+    {
+        return Err(ResolutionError::InvalidStorage);
+    }
+    let parents: Vec<Vec<DeclarationId>> = direct
+        .iter()
+        .map(|row| row.iter().map(|(parent, _)| *parent).collect())
+        .collect();
+    let mut closure: Vec<Vec<(DeclarationId, u8)>> = vec![Vec::new(); count];
     let mut row = Vec::new();
-    let mut updates: Vec<(usize, Vec<(DeclarationId, u8)>)> = Vec::new();
-    let pass_limit = count.checked_add(1).ok_or(ResolutionError::Capacity)?;
-    for _ in 0..pass_limit {
-        updates.clear();
-        for index in 0..count {
-            if !direct[index]
+    visit_components_targets_first(&parents, |component, _| {
+        let is_cyclic = component.len() > 1
+            || parents[component[0]]
                 .iter()
-                .any(|(parent, _)| changed[parent.index()])
-            {
-                continue;
-            }
-            row.clear();
-            for (parent, parent_scopes) in &direct[index] {
-                row.push((*parent, *parent_scopes));
-                for (ancestor, ancestor_scopes) in &closure[parent.index()] {
-                    let scopes = parent_scopes & ancestor_scopes;
-                    if scopes != 0 {
-                        row.push((*ancestor, scopes));
+                .any(|parent| parent.index() == component[0]);
+        // Rows only grow from empty over the finite `(DeclarationId, u8)` domain, so iteration
+        // inside a cyclic component always converges.
+        loop {
+            let mut changed = false;
+            for member in component.iter().copied() {
+                row.clear();
+                for (parent, parent_scopes) in &direct[member] {
+                    row.push((*parent, *parent_scopes));
+                    for (ancestor, ancestor_scopes) in &closure[parent.index()] {
+                        let scopes = parent_scopes & ancestor_scopes;
+                        if scopes != 0 {
+                            row.push((*ancestor, scopes));
+                        }
                     }
                 }
+                merge_scopes(&mut row);
+                if row != closure[member] {
+                    closure[member] = row.clone();
+                    changed = true;
+                }
             }
-            merge_scopes(&mut row);
-            if row != closure[index] {
-                updates.push((index, row.clone()));
+            if !is_cyclic || !changed {
+                return Ok::<(), ResolutionError>(());
             }
         }
-        changed.fill(false);
-        if updates.is_empty() {
-            break;
-        }
-        for (index, updated) in updates.drain(..) {
-            changed[index] = true;
-            closure[index] = updated;
-        }
-    }
+    })?;
     Ok(closure)
 }
 

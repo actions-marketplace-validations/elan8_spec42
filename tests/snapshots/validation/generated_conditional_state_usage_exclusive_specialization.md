@@ -28,12 +28,6 @@ package StateUsageExclusiveSpecialization {
 (fixture-diagnostics
   (document "memory://snapshot/generated_conditional_state_usage_exclusive_specialization.md"
     (diagnostics
-      (diagnostic
-        (severity information)
-        (code "missing_initial_state")
-        (source "semantic")
-        (range (start 1 4) (end 3 5))
-      )
     )
   )
 )
@@ -41,7 +35,7 @@ package StateUsageExclusiveSpecialization {
 # SMG
 ~~~sexpr
 (semantic-model
-  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:397af6bbaaa4c2a3bdc58cdd50f763f91d7df87cb862bcf403abcdcb9dd2dbfb") (admitted (standard-library 94)))
+  (publication (phase resolved) (completeness complete) (has-evaluation true) (source-digest "blake3:53057501c6aadc2ea602480f83633fd4692de961c1d7ace8785a60fcf9f75157") (admitted (standard-library 94)))
   (declarations
     (declaration (id (node (document "memory://snapshot/generated_conditional_state_usage_exclusive_specialization.md") (qualified-name "StateUsageExclusiveSpecialization"))) (kind package) (membership (kind owning) (visibility default)))
     (declaration (id (node (document "memory://snapshot/generated_conditional_state_usage_exclusive_specialization.md") (qualified-name "StateUsageExclusiveSpecialization::Machine"))) (kind state-def) (membership (kind owning) (visibility default)))

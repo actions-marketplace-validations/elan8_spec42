@@ -3,7 +3,7 @@
 use clap::Parser;
 use lsp_server::host::logging::init_tracing;
 use spec42::cli::Cli;
-use spec42::run_cli;
+use spec42::run_cli_before_exit;
 
 /// Larger than the OS-provided main thread stack (1 MiB on Windows -- vs. 8 MiB typical on Linux/
 /// macOS) so ordinary, non-adversarial parsing work can't overflow it. Debug builds in particular
@@ -26,11 +26,20 @@ fn main() -> ExitCode {
 }
 
 fn run() -> ExitCode {
-    let runtime = tokio::runtime::Runtime::new().expect("failed to build tokio runtime");
+    // Parsed first, so `--help` and `--version` answer without starting a worker pool.
+    let cli = Cli::parse();
+    if let Err(error) = sysml_query::syntax::install_parser_worker_pool() {
+        eprintln!("spec42: failed to start the worker pool: {error}");
+        return ExitCode::from(2);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(sysml_query::syntax::PARSER_THREAD_STACK_SIZE)
+        .build()
+        .expect("failed to build tokio runtime");
     runtime.block_on(async {
         init_tracing();
-        let cli = Cli::parse();
-        match run_cli(cli).await {
+        match run_cli_before_exit(cli).await {
             Ok(code) => code,
             Err(message) => {
                 eprintln!("{message}");

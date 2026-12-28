@@ -75,6 +75,16 @@ export type DiagramViewCatalog = {
     namespace?: string | null;
     source: { uri: string; range?: { startLine: number; startCharacter: number; endLine: number; endCharacter: number } };
   }>;
+  /** Authored views no standard view definition types; listed with why, never drawn. */
+  nonstandardViews: NonstandardView[];
+};
+
+export type NonstandardView = {
+  name: string;
+  namespace: string | null;
+  documentUri: string;
+  /** Qualified names of the view definitions that type the view. */
+  definitions: string[];
 };
 
 export function parseDiagramViewCatalog(value: unknown): DiagramViewCatalog {
@@ -103,7 +113,40 @@ export function parseDiagramViewCatalog(value: unknown): DiagramViewCatalog {
       source: { uri: source.uri, ...(range ? {range} : {}) } };
 
   });
-  return { modelDigest: candidate.modelDigest, views };
+  // Older servers do not report them.
+  const nonstandard = candidate.nonstandardViews === undefined ? [] : candidate.nonstandardViews;
+  if (!Array.isArray(nonstandard)) throw new Error("Spec42 returned invalid nonstandard views.");
+  const nonstandardViews = nonstandard.map((entry): NonstandardView => {
+    const view = (entry ?? {}) as Record<string, unknown>;
+    const source = view.source as Record<string, unknown> | undefined;
+    if (typeof view.name !== "string" || !source || typeof source.uri !== "string" ||
+        (view.namespace !== null && typeof view.namespace !== "string") ||
+        !Array.isArray(view.definitions) || !view.definitions.every((definition) => typeof definition === "string")) {
+      throw new Error("Spec42 returned a malformed nonstandard view.");
+    }
+    return { name: view.name, namespace: view.namespace as string | null, documentUri: source.uri, definitions: view.definitions as string[] };
+  });
+  return { modelDigest: candidate.modelDigest, views, nonstandardViews };
+}
+
+/** The picker group of the authored views that cannot be drawn, listed after every other group. */
+export const NONSTANDARD_VIEWS_GROUP = "Views that cannot be drawn";
+
+/** Why a nonstandard view is not drawn, naming the view definitions that type it. */
+export function nonstandardViewReason(view: NonstandardView): string {
+  if (view.definitions.length === 0) {
+    return `${view.name} has no view definition that types it, so no view kind draws it. ` +
+      "Type it by a standard view definition such as GeneralView.";
+  }
+  return `${view.name} is typed by ${view.definitions.join(", ")}, which is not a standard view definition and ` +
+    "specializes none, so no view kind draws it. Type it by a standard view definition such as GeneralView, or specialize one.";
+}
+
+/** The picker label of a view that cannot be drawn: its qualified name and why, in short, since a
+ * disabled option's tooltip may never show. */
+export function nonstandardViewLabel(view: NonstandardView): string {
+  const name = view.namespace ? `${view.namespace}::${view.name}` : view.name;
+  return `${name} · not a standard view kind`;
 }
 
 export function diagramViewsForDocument(
@@ -111,7 +154,7 @@ export function diagramViewsForDocument(
   documentUri: string
 ): Array<typeof DIAGRAM_VIEWS[number]> {
   const authoredKinds = new Set(catalog.views
-    .filter((view) => view.source.uri === documentUri)
+    .filter((view) => view.reference.kind !== "default-view" && view.source.uri === documentUri)
     .map((view) => view.kind));
   return DIAGRAM_VIEWS.filter((view) => authoredKinds.has(view.id));
 }
@@ -125,9 +168,14 @@ export type DiagramViewOption = {
   /** Canonical definition document; grouping uses its semantic owner namespace. */
   documentUri: string;
   group: string;
+  /** A default view, which the model does not author; listed after the authored views. */
+  isDefault: boolean;
   kindLabel?: string;
   definition?: SourceNavigation;
 };
+
+/** The picker group of the default views, listed after every authored namespace. */
+export const DEFAULT_VIEWS_GROUP = "Default views";
 
 const DIAGRAM_VIEW_LABELS = new Map<DiagramViewId, string>(
   DIAGRAM_VIEWS.map((view) => [view.id, view.label]),
@@ -144,32 +192,68 @@ function basename(uri: string): string {
   }
 }
 
+/** The last `count` path segments of `uri`, decoded: `b/model.sysml` for two. */
+function pathTail(uri: string, count: number): string {
+  const segments = uri.replace(/[/\\]+$/, "").split(/[/\\]/);
+  const tail = segments.slice(-count).join("/");
+  try {
+    return decodeURIComponent(tail);
+  } catch {
+    return tail;
+  }
+}
+
 function toOption(view: DiagramViewCatalog["views"][number]): DiagramViewOption {
+  const kindLabel = DIAGRAM_VIEW_LABELS.get(view.kind) ?? view.kind;
+  if (view.reference.kind === "default-view") {
+    return {
+      handle: view.handle,
+      kind: view.kind,
+      name: view.name,
+      label: `${kindLabel} · ${basename(view.source.uri)}`,
+      kindLabel,
+      documentUri: view.source.uri,
+      group: DEFAULT_VIEWS_GROUP,
+      isDefault: true,
+    };
+  }
   return {
     handle: view.handle,
     kind: view.kind,
     name: view.name,
     label: view.name,
-    kindLabel: DIAGRAM_VIEW_LABELS.get(view.kind) ?? view.kind,
+    kindLabel,
     documentUri: view.source.uri,
     group: view.namespace === null ? "(Root namespace)"
       : view.namespace === "" ? "(Unnamed namespace)"
       : view.namespace ?? "(Namespace unavailable)",
+    isDefault: false,
     ...(view.source.range ? { definition: { ...view.source.range, uri: view.source.uri } } : {}),
   };
 }
 
-/** Namespace groups and view names sort alphabetically, independently of kind and file.
- * Older servers without ownership metadata get an explicit unavailable group, not a guessed owner. */
+/** Namespace groups and view names sort alphabetically, independently of kind and file; the
+ * default views follow every authored view. Older servers without ownership metadata get an
+ * explicit unavailable group, not a guessed owner. */
 export function allDiagramViewOptions(catalog: DiagramViewCatalog): DiagramViewOption[] {
   const options = catalog.views.map(toOption);
+  // A default view is labelled by its file; files of the same name in different folders take as
+  // much of their path as tells them apart.
+  const defaults = options.filter((option) => option.isDefault);
+  for (let segments = 2; segments <= 64; segments++) {
+    const labels = new Map<string, number>();
+    for (const option of defaults) labels.set(option.label, (labels.get(option.label) ?? 0) + 1);
+    const clashing = defaults.filter((option) => (labels.get(option.label) ?? 0) > 1);
+    if (clashing.length === 0) break;
+    for (const option of clashing) option.label = `${option.kindLabel} · ${pathTail(option.documentUri, segments)}`;
+  }
   const counts = new Map<string, number>();
-  for (const option of options) {
+  for (const option of options.filter((option) => !option.isDefault)) {
     for (const key of [JSON.stringify([option.group, option.name]), JSON.stringify([option.group, option.name, option.kind])]) {
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
   }
-  for (const option of options) {
+  for (const option of options.filter((option) => !option.isDefault)) {
     if ((counts.get(JSON.stringify([option.group, option.name])) ?? 0) > 1) {
       option.label = `${option.name} · ${option.kindLabel}`;
       if ((counts.get(JSON.stringify([option.group, option.name, option.kind])) ?? 0) > 1) {
@@ -178,15 +262,16 @@ export function allDiagramViewOptions(catalog: DiagramViewCatalog): DiagramViewO
     }
   }
   const alphabetically = (a: string, b: string) => a.localeCompare(b, undefined, {sensitivity:"base", numeric:true}) || a.localeCompare(b);
-  return options.sort((a, b) => alphabetically(a.group,b.group) || alphabetically(a.name,b.name) || a.kind.localeCompare(b.kind) || a.documentUri.localeCompare(b.documentUri) || a.handle.localeCompare(b.handle));
+  return options.sort((a, b) => Number(a.isDefault) - Number(b.isDefault) || alphabetically(a.group,b.group) || alphabetically(a.name,b.name) || a.kind.localeCompare(b.kind) || a.documentUri.localeCompare(b.documentUri) || a.handle.localeCompare(b.handle));
 }
 
-/** The subset authored in `documentUri` (used to pick a sensible default when a file is active). */
+/** The views authored in `documentUri`, without its default view (used to pick a sensible
+ * default when a file is active). */
 export function authoredDiagramViewOptions(
   catalog: DiagramViewCatalog,
   documentUri: string,
 ): DiagramViewOption[] {
-  return allDiagramViewOptions(catalog).filter((option) => option.documentUri === documentUri);
+  return allDiagramViewOptions(catalog).filter((option) => !option.isDefault && option.documentUri === documentUri);
 }
 
 export function diagramViewKindForHandle(
@@ -290,6 +375,48 @@ function isCompletenessReasonShape(reason: Record<string, unknown>, nodeCount: n
   }
 }
 
+function isRendering(value: unknown, referenceCount: number): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object") return false;
+  const rendering = value as Record<string, unknown>;
+  switch (rendering.status) {
+    case "supported":
+    case "unsupported":
+      if (rendering.kind === "relationship-matrix" && rendering.status === "supported") {
+        const matrix = rendering.matrix as Record<string, unknown> | undefined;
+        if (!matrix || !["satisfaction", "verification", "derivation"].some(kind => kind === matrix.relationship) ||
+            (matrix.rows !== "source" && matrix.rows !== "target")) return false;
+      } else if (rendering.matrix !== undefined) return false;
+      return indexIn(rendering.target, referenceCount) &&
+        (rendering.status === "unsupported" && rendering.kind === null ||
+          ["element-table", "interconnection-diagram", "tree-diagram", "textual-notation", "relationship-matrix"]
+            .some(kind => kind === rendering.kind));
+    case "unresolved":
+    case "ambiguous":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isElementTable(value: unknown, rendering: unknown, referenceCount: number, sourceCount: number): boolean {
+  const selection = rendering as Record<string, unknown> | undefined;
+  const expected = selection?.status === "supported" && selection.kind === "element-table";
+  if (!expected) return value === undefined;
+  if (!value || typeof value !== "object") return false;
+  const { columns, rows } = value as Record<string, unknown>;
+  if (!Array.isArray(columns) || columns.length < 2 || !Array.isArray(rows)) return false;
+  return columns.every((column, index) => {
+    if (!column || typeof column !== "object") return false;
+    if (index === 0) return column.kind === "identifier";
+    if (index === 1) return column.kind === "name";
+    if (index === 2 && column.kind === "documentation") return true;
+    return column.kind === "view" && indexIn(column.reference, referenceCount) && typeof column.name === "string";
+  }) && rows.every(row => row && indexIn(row.reference, referenceCount) &&
+    indexIn(row.source, sourceCount) && Array.isArray(row.cells) && row.cells.length === columns.length &&
+    row.cells.every((cell: unknown) => cell === null || typeof cell === "string"));
+}
+
 export function parseDiagramProduct(text: string): DiagramProduct {
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > MAX_DIAGRAM_PRODUCT_BYTES) throw new Error(oversizedProductMessage(text, bytes));
@@ -308,6 +435,12 @@ export function parseDiagramProduct(text: string): DiagramProduct {
       !Array.isArray(documents) || !documents.every(isDiagramDocument) ||
       !Array.isArray(sources) || !sources.every((source) => isDiagramSource(source, documents.length)) ||
       !Array.isArray(references) || !references.every((reference) => isProductReference(reference, documents.length, sources.length, references.length)) ||
+      !isRendering(product.rendering, references.length) ||
+      !isElementTable(product.elementTable, product.rendering, references.length, sources.length) ||
+      ((product.rendering as Record<string, unknown> | undefined)?.status === "supported" &&
+        (product.rendering as Record<string, unknown>).kind === "textual-notation"
+          ? typeof product.textualNotation !== "string"
+          : product.textualNotation !== undefined) ||
       !view || !DIAGRAM_VIEWS.some((candidate) => candidate.id === view.kind) ||
       !indexIn(view.reference, references.length) || !indexIn(view.source, sources.length) || typeof view.name !== "string" ||
       !completeness || !["complete", "incomplete"].includes(String(completeness.status)) || !Array.isArray(completeness.reasons) ||
@@ -320,6 +453,18 @@ export function parseDiagramProduct(text: string): DiagramProduct {
     throw new Error(`Generated diagram product does not match schema version ${DIAGRAM_PRODUCT_SCHEMA_VERSION}.`);
   }
   const presentationKeys = (projection.nodes as Array<{ presentationKey: string }>).map(node => node.presentationKey);
+  const rendering = product.rendering as Record<string, unknown> | undefined;
+  const crossKindInterconnection = rendering?.status === "supported" &&
+    rendering.kind === "interconnection-diagram" && view.kind !== "interconnection-view";
+  const interconnection = product.interconnectionMetadata as Record<string, unknown> | undefined;
+  if (crossKindInterconnection
+    ? !interconnection || !["parts", "ports", "connectors"].every(key => {
+      const members = interconnection[key];
+      return Array.isArray(members) && members.every(index => indexIn(index, (projection.nodes as unknown[]).length));
+    }) || !Array.isArray(interconnection.portFamilies)
+    : interconnection !== undefined) {
+    throw new Error("Generated diagram product has invalid interconnection metadata.");
+  }
   if (new Set(presentationKeys).size !== presentationKeys.length) {
     throw new Error("Generated diagram product has duplicate presentation keys.");
   }
@@ -410,6 +555,7 @@ function isProductReference(value: unknown, documentCount: number, sourceCount: 
   if (!value || typeof value !== "object") return false;
   const reference = value as Record<string, unknown>;
   if (reference.kind === "qualified-name") return indexIn(reference.document, documentCount) && typeof reference.qualifiedName === "string";
+  if (reference.kind === "default-view") return indexIn(reference.document, documentCount);
   if (reference.kind === "tooling-element-id") return typeof reference.elementId === "string" && typeof reference.sourceDomain === "string";
   if (reference.kind === "source-anchor") return indexIn(reference.source, sourceCount) && typeof reference.metaclass === "string" &&
     (reference.ownerQualifiedName === null || typeof reference.ownerQualifiedName === "string");
@@ -470,6 +616,8 @@ function isDiagramRelationship(value: unknown, referenceCount: number, sourceCou
 export function isDiagramSemanticReference(value: unknown): value is DiagramSemanticReference {
   if (!value || typeof value !== "object") return false;
   const reference = value as Record<string, unknown>;
+  // A default view belongs to a workspace document and names no element.
+  if (reference.kind === "default-view") return typeof reference.document === "string";
   if (typeof reference.kind !== "string" || typeof reference.sourceDomain !== "string") return false;
   if (reference.kind === "qualified-name") {
     return typeof reference.document === "string" && typeof reference.qualifiedName === "string";

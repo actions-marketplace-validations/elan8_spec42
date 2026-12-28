@@ -12,7 +12,6 @@ use sysml_query::syntax::{ParsedSource, SyntaxOutlineKind, SyntaxOutlineNode, Sy
 use url::Url;
 
 use crate::dto::{TextEditDto, TextEditSuggestion};
-use crate::text::utf16_len;
 use crate::workspace::WorkspaceSnapshot;
 
 /// The fixes for the unresolved or ambiguous reference at `position`.
@@ -227,6 +226,60 @@ pub fn explicit_redefinition_quick_fix(
     ))
 }
 
+/// Declare the document's default General View in the model: the equivalent `view` usage,
+/// appended to the document's root namespace. Afterwards it is an authored view the user can
+/// refine; the text stays the only place a view is defined.
+pub fn add_default_view(
+    workspace: &impl WorkspaceSnapshot,
+    document_path: &str,
+) -> Option<TextEditSuggestion> {
+    let document = PublishedDocument::current(workspace, document_path)?;
+    let id = document.model.document_of(document.uri.as_str())?;
+    let QueryAnswer::Resolved(declaration) = document
+        .model
+        .diagrams()
+        .default_view_declaration(id, sysml_query::resolved_slice::DiagramViewKind::General)
+        .answer
+    else {
+        return None;
+    };
+    let newline = document.newline();
+    let mut text = String::new();
+    // Separate the view from the last member by a blank line, ending what is there with a line
+    // break first.
+    if !document.text.is_empty() {
+        if !document.text.ends_with('\n') {
+            text.push_str(newline);
+        }
+        if !document.text.trim_end_matches(['\r', '\n']).is_empty()
+            && !document.text.ends_with(&format!("{newline}{newline}"))
+        {
+            text.push_str(newline);
+        }
+    }
+    let edits = document.model.edits();
+    let name = declaration.name.spelling();
+    text.push_str(&format!(
+        "view {name} : {} {{{newline}",
+        edits.import_path(declaration.definition)?
+    ));
+    for member in declaration.exposes.iter() {
+        text.push_str(&format!(
+            "    expose {};{newline}",
+            edits.import_reference_spelling(*member)?
+        ));
+    }
+    text.push_str(&format!("}}{newline}"));
+    let end = crate::text::document_end(document.text);
+    Some(
+        TextEditSuggestion::new(
+            format!("Add the default General View to the model as `{name}`"),
+            vec![document.insert(end, text)],
+        )
+        .with_preferred(false),
+    )
+}
+
 /// One document as the publication saw it: its text and the model published from it.
 struct PublishedDocument<'w> {
     uri: Url,
@@ -265,7 +318,7 @@ impl<'w> PublishedDocument<'w> {
     }
 
     fn line(&self, line: u32) -> &str {
-        self.text.lines().nth(line as usize).unwrap_or_default()
+        crate::source_edit::line(self.text, line)
     }
 
     fn position(&self, line: u32, characters: u32) -> TextPosition {
@@ -273,8 +326,7 @@ impl<'w> PublishedDocument<'w> {
     }
 
     fn indent(&self, line: u32) -> &str {
-        let line = self.line(line);
-        &line[..line.len() - line.trim_start().len()]
+        crate::source_edit::indent(self.text, line)
     }
 
     fn newline(&self) -> &'static str {
@@ -292,10 +344,7 @@ impl<'w> PublishedDocument<'w> {
     /// The indentation of a member of `body`: that of its first non-blank line, or one level
     /// deeper than the line that opens it.
     fn member_indent(&self, body: &SyntaxRange) -> String {
-        (body.start_line + 1..body.end_line)
-            .find(|line| !self.line(*line).trim().is_empty())
-            .map(|line| self.indent(line).to_string())
-            .unwrap_or_else(|| format!("{}    ", self.indent(body.start_line)))
+        crate::source_edit::member_indent(self.text, body)
     }
 
     /// Insert `statement` as a new member after the anchor, on its own line when the anchor ends
@@ -389,7 +438,8 @@ impl<'w> PublishedDocument<'w> {
         )
     }
 
-    /// Declare the missing definition as the last member of the namespace the reference is in.
+    /// Declare the missing definition in the namespace the reference is in, above the member that
+    /// holds the reference, so it comes before its first use.
     ///
     /// The reference is one unqualified name, so its authored text is the name to declare.
     fn create_definition_fix(
@@ -402,44 +452,20 @@ impl<'w> PublishedDocument<'w> {
         let keyword = definition_keyword(kind)?;
         let name = self.slice(reference)?;
         let declaration = format!("{keyword} {name};");
-        let edit = match namespace {
-            Some(namespace) => {
-                let body = package(parsed, &namespace)?.body_range?;
-                let close = body.end_character.checked_sub(1)?;
-                let offset =
-                    crate::text::position_to_byte_offset(self.line(body.end_line), 0, close)?;
-                let mut before_close = self.line(body.end_line)[..offset].chars();
-                if body.end_line > body.start_line && before_close.all(char::is_whitespace) {
-                    self.insert(
-                        TextPosition::new(body.end_line, 0),
-                        format!("{}{declaration}\n", self.member_indent(&body)),
-                    )
-                } else {
-                    self.insert(
-                        self.position(body.end_line, close),
-                        format!("{declaration} "),
-                    )
-                }
-            }
-            None => {
-                let line_count = self.text.lines().count() as u32;
-                let end = match line_count.checked_sub(1) {
-                    Some(last) if !self.text.ends_with('\n') => {
-                        TextPosition::new(last, utf16_len(self.line(last)))
-                    }
-                    _ => TextPosition::new(line_count, 0),
-                };
-                let separator = if self.text.ends_with('\n') || self.text.is_empty() {
-                    ""
-                } else {
-                    "\n"
-                };
-                self.insert(end, format!("{separator}{declaration}\n"))
-            }
+        let namespace = match namespace {
+            Some(namespace) => Some(package(parsed, &namespace)?),
+            None => None,
         };
+        let (at, text) = crate::source_edit::above_holding_member(
+            self.text,
+            namespace.as_ref(),
+            &parsed.outline(),
+            reference.start.line,
+            &declaration,
+        )?;
         Some(TextEditSuggestion::new(
             format!("Create `{keyword} {name}`"),
-            vec![edit],
+            vec![self.insert(at, text)],
         ))
     }
 

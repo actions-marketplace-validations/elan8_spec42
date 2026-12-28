@@ -1,19 +1,28 @@
 {
   "name": "spec42",
-  "displayName": "SysML v2 Editor",
+  "displayName": "Spec42 – SysML v2 Editor & Diagrams",
   "publisher": "Elan8",
   "icon": "logo/logo.png",
-  "description": "Open, local-first SysML v2 and KerML tooling with live editing and the same analysis engine for CI and assistants.",
-  "version": "0.60.2",
+  "description": "SysML v2 and KerML editor with live validation, the eight standard diagram views and the same analysis engine in the editor, CLI and CI. Free, open source and local.",
+  "version": "0.67.0",
   "license": "MIT",
   "keywords": [
     "sysml",
     "sysml-v2",
+    "sysml v2",
+    "sysmlv2",
     "kerml",
     "mbse",
     "systems engineering",
     "model based systems engineering",
+    "systems modeling language",
+    "diagram",
+    "sysml diagram",
+    "interconnection view",
+    "state machine",
+    "requirements",
     "model validation",
+    "omg",
     "lsp"
   ],
   "repository": {
@@ -34,7 +43,8 @@
   ],
   "activationEvents": [
     "workspaceContains:**/*.sysml",
-    "workspaceContains:**/*.kerml"
+    "workspaceContains:**/*.kerml",
+    "onView:spec42Elan8Tools"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -155,6 +165,19 @@
       }
     ],
     "commands": [
+      { "command": "spec42.doc42.install", "title": "Install Doc42", "category": "Spec42" },
+      { "command": "spec42.doc42.installationGuide", "title": "Open Doc42 Installation Guide", "category": "Spec42" },
+      { "command": "spec42.elan8Tools.enterApiToken", "title": "Enter Elan8 API Token", "category": "Spec42" },
+      { "command": "spec42.elan8Tools.checkToken", "title": "Check Elan8 API Token", "category": "Spec42" },
+      { "command": "spec42.doc42.generate", "title": "Generate Doc42 PDF", "category": "Spec42" },
+      { "command": "spec42.doc42.generateAll", "title": "Generate All Doc42 PDFs", "category": "Spec42" },
+      { "command": "spec42.doc42.livePreview", "title": "Open Doc42 Viewer", "category": "Spec42" },
+      { "command": "spec42.doc42.findInPdf", "title": "Find Selection in Doc42 PDF", "category": "Spec42", "enablement": "spec42.doc42.navigation" },
+      { "command": "spec42.doc42.check", "title": "Check Doc42 Document", "category": "Spec42" },
+      { "command": "spec42.doc42.addDocumentGuide", "title": "Add a Doc42 Document", "category": "Spec42" },
+      { "command": "spec42.doc42.openLastPdf", "title": "Open Last Doc42 Build", "category": "Spec42" },
+      { "command": "spec42.elan8Tools.plans", "title": "View Elan8 Plans and Trials", "category": "Spec42" },
+      { "command": "spec42.elan8Tools.refresh", "title": "Refresh ModelApps", "category": "Spec42", "icon": "$(refresh)" },
       {
         "command": "sysml.formatDocument",
         "title": "Format SysML Document",
@@ -193,6 +216,64 @@
         "icon": "$(go-to-file)",
         "category": "Spec42",
         "enablement": "spec42.diagram.canGoToDefinition"
+      },
+      {
+        "command": "spec42.diagram.addViewToModel",
+        "title": "Add View to Model",
+        "icon": "$(add)",
+        "category": "Spec42",
+        "enablement": "spec42.diagram.canAddView"
+      },
+      {
+        "command": "spec42.diagram.renameElement",
+        "title": "Rename...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.addPart",
+        "title": "Add Part...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.addPort",
+        "title": "Add Port...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.addAttribute",
+        "title": "Add Attribute...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.connect",
+        "title": "Connect to...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.deleteConnection",
+        "title": "Delete Connection...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.deleteElement",
+        "title": "Delete...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.createView",
+        "title": "Create View...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.createView",
+        "title": "Create View...",
+        "category": "Spec42"
+      },
+      {
+        "command": "spec42.diagram.resetLayout",
+        "title": "Reset Layout",
+        "category": "Spec42",
+        "enablement": "spec42.diagram.hasManualLayout"
       },
       {
         "command": "spec42.diagram.export",
@@ -326,7 +407,20 @@
       }
     ],
     "menus": {
+      "editor/context": [
+        {
+          "command": "spec42.createView",
+          "when": "editorLangId == sysml",
+          "group": "1_modification@9"
+        },
+        {
+          "command": "spec42.doc42.findInPdf",
+          "when": "spec42.doc42.navigation && (editorLangId == sysml || editorLangId == kerml || editorLangId == markdown)",
+          "group": "navigation@10"
+        }
+      ],
       "view/title": [
+        { "command": "spec42.elan8Tools.refresh", "when": "view == spec42Elan8Tools", "group": "navigation" },
         {
           "command": "sysml.library.refresh",
           "when": "view == spec42Library",
@@ -336,6 +430,11 @@
           "command": "spec42.examples.refresh",
           "when": "view == spec42Examples",
           "group": "navigation"
+        },
+        {
+          "command": "spec42.diagram.addViewToModel",
+          "when": "view == spec42DiagramView && spec42.diagram.canAddView",
+          "group": "navigation@0"
         },
         {
           "command": "spec42.diagram.home",
@@ -351,6 +450,53 @@
           "command": "spec42.diagram.export",
           "when": "view == spec42DiagramView",
           "group": "navigation@3"
+        },
+        {
+          "command": "spec42.diagram.resetLayout",
+          "when": "view == spec42DiagramView && spec42.diagram.hasManualLayout",
+          "group": "layout@1"
+        }
+      ],
+      "webview/context": [
+        {
+          "command": "spec42.diagram.renameElement",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramNode' && spec42Rename",
+          "group": "1_modify@1"
+        },
+        {
+          "command": "spec42.diagram.addPart",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramNode' && spec42AddPart",
+          "group": "2_add@1"
+        },
+        {
+          "command": "spec42.diagram.addPort",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramNode' && spec42AddPort",
+          "group": "2_add@2"
+        },
+        {
+          "command": "spec42.diagram.addAttribute",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramNode' && spec42AddAttribute",
+          "group": "2_add@3"
+        },
+        {
+          "command": "spec42.diagram.connect",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramNode' && spec42Connect",
+          "group": "2_add@4"
+        },
+        {
+          "command": "spec42.diagram.deleteConnection",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramEdge' && spec42Delete",
+          "group": "3_delete@1"
+        },
+        {
+          "command": "spec42.diagram.deleteElement",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramNode' && spec42Delete",
+          "group": "3_delete@1"
+        },
+        {
+          "command": "spec42.diagram.createView",
+          "when": "webviewId == 'spec42DiagramView' && webviewSection == 'diagramNode' && spec42CreateView",
+          "group": "4_view@1"
         }
       ],
       "view/item/context": [
@@ -361,6 +507,46 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "spec42.diagram.resetLayout",
+          "when": "spec42.diagram.hasManualLayout"
+        },
+        {
+          "command": "spec42.diagram.renameElement",
+          "when": "false"
+        },
+        {
+          "command": "spec42.diagram.createView",
+          "when": "false"
+        },
+        {
+          "command": "spec42.createView",
+          "when": "editorLangId == sysml"
+        },
+        {
+          "command": "spec42.diagram.addPart",
+          "when": "false"
+        },
+        {
+          "command": "spec42.diagram.addPort",
+          "when": "false"
+        },
+        {
+          "command": "spec42.diagram.addAttribute",
+          "when": "false"
+        },
+        {
+          "command": "spec42.diagram.deleteElement",
+          "when": "false"
+        },
+        {
+          "command": "spec42.diagram.deleteConnection",
+          "when": "false"
+        },
+        {
+          "command": "spec42.diagram.connect",
+          "when": "false"
+        },
         {
           "command": "sysml.formatDocument",
           "when": "resourceLangId == sysml || resourceLangId == kerml"
@@ -420,6 +606,10 @@
         {
           "command": "spec42.diagram.export",
           "when": "spec42.diagram.hasFrame"
+        },
+        {
+          "command": "spec42.diagram.addViewToModel",
+          "when": "spec42.diagram.canAddView"
         }
       ]
     },
@@ -454,6 +644,10 @@
           "name": "Library",
           "type": "webview",
           "contextualTitle": "Spec42 Library"
+        },
+        {
+          "id": "spec42Elan8Tools",
+          "name": "ModelApps"
         }
       ],
       "sysmlInspectorContainer": [
@@ -592,6 +786,13 @@
           "default": [],
           "description": "Custom paths to additional SysML library roots. Files under these paths are indexed for hover, go-to-definition, and completion."
         },
+        "spec42.doc42.libraryPaths": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "default": null,
+          "scope": "resource",
+          "description": "Extra library roots for Doc42, relative to the workspace folder. Null uses spec42.libraryPaths. An empty list uses Doc42's bundled libraries and the project's spec42.toml settings."
+        },
         "spec42.disabledLibraries": {
           "type": "array",
           "items": {
@@ -627,6 +828,16 @@
           "type": "boolean",
           "default": false,
           "description": "Log semantic-token AST ranges and merge overrides to the SysML output channel. Requires a language server restart. Leave this off during normal use."
+        },
+        "spec42.inlayHints.evaluatedValues": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show computed feature values and inherited roll-up results inline."
+        },
+        "spec42.inlayHints.implicitTypes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show types inherited through redefinition or subsetting inline."
         },
         "spec42.workspace.maxFilesPerPattern": {
           "type": "number",
@@ -674,9 +885,11 @@
     "stage:package-content": "node scripts/stage-package-content.js",
     "build:extension": "node scripts/build-extension.js",
     "build:diagram-webview": "node scripts/build-diagram-webview.js",
-    "compile": "npm run typecheck && tsc -p ./ && npm run build:extension && npm run build:diagram-webview",
+    "build:pdf-preview": "node scripts/stage-pdf-preview.js",
+    "compile": "npm run typecheck && tsc -p ./ && npm run build:extension && npm run build:diagram-webview && npm run build:pdf-preview",
     "test:lm-cli-unit": "tsc -p ./ && node --test out/test/suite/spec42Cli.test.js",
     "test:diagram-unit": "tsc -p ./ && node --test out/test/suite/diagramViewerCore.test.js",
+    "test:doc42-unit": "tsc -p ./ && node --test out/test/suite/doc42Cli.test.js out/test/suite/doc42EditorProcess.test.js out/test/suite/elan8Token.test.js",
     "typecheck": "tsc -p ./ --noEmit",
     "watch": "tsc -watch -p ./",
     "test": "vscode-test",
@@ -695,6 +908,8 @@
     "@vscode/test-electron": "^2.4.1",
     "@vscode/vsce": "^4.1.0",
     "esbuild": "^0.25.12",
+    "ovsx": "1.4.0",
+    "pdfjs-dist": "5.7.284",
     "typescript": "~5.6.0",
     "yauzl": "^2.10.0"
   },
@@ -704,7 +919,7 @@
   },
   "overrides": {
     "glob": "^14.0.3",
-    "minimatch": "^11.0.2",
+    "minimatch": "^11.0.8",
     "mocha": {
       "diff": "^8.0.4",
       "serialize-javascript": "^7.1.3"

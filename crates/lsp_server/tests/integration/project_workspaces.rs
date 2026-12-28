@@ -2,6 +2,68 @@ use std::path::Path;
 
 use super::harness::{next_id, read_response, send_message, spawn_server, spawn_server_with_env};
 
+#[test]
+fn declared_library_directory_events_recover_admission_and_preserve_unsaved_source() {
+    use super::harness::TestSession;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let project = base.join("project");
+    let external = base.join("external");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("spec42.toml"),
+        "library_paths = ['../external']",
+    )
+    .unwrap();
+    let model = project.join("App.sysml");
+    let saved = "package App;";
+    let unsaved = "package App { private import Lib::*; part edited : Widget; }";
+    std::fs::write(&model, saved).unwrap();
+    let uri = sysml_query::source::path_to_file_url(&model).unwrap();
+    let mut session = TestSession::new();
+    session.initialize_with_root(
+        "missing-library-recovery",
+        &url::Url::from_directory_path(&project).unwrap(),
+    );
+    session.did_open(uri.as_str(), saved, 1);
+    session.did_change_full(uri.as_str(), unsaved, 2);
+    let request = json!({"textDocument":{"uri":uri},"position":{"line":0,"character":position_of(unsaved,"Widget")}});
+    let error = session.request_once("textDocument/definition", request.clone());
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a directory"),
+        "{error}"
+    );
+
+    std::fs::create_dir(&external).unwrap();
+    let definition = external.join("Lib.sysml");
+    std::fs::write(&definition, "package Lib { part def Widget; }").unwrap();
+    let external_uri = url::Url::from_directory_path(&external).unwrap();
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":external_uri,"type":1}]}),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let expected = sysml_query::source::path_to_file_url(&definition).unwrap();
+    loop {
+        let response = session.request_once("textDocument/definition", request.clone());
+        if response["result"]["uri"].as_str() == Some(expected.as_str()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "library recovery failed: {response}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The unsaved source was retained across admission rather than re-read from disk.
+    assert_eq!(std::fs::read_to_string(&model).unwrap(), saved);
+}
+
 const SYSTEMS_RESOURCE: &str = "https://www.omg.org/spec/SysML/20250201/Systems-Library.kpar";
 
 fn write_manifest(root: &Path, usage: serde_json::Value) {
@@ -80,26 +142,26 @@ fn position_of(text: &str, needle: &str) -> u32 {
 
 fn fake_stdlib(root: &Path) {
     for name in [
-        "Kernel_Semantic_Library-1.0.0",
-        "Kernel_Data_Type_Library-1.0.0",
-        "Kernel_Function_Library-1.0.0",
-        "SysML_Systems_Library-2.0.0",
-        "SysML_Quantities_and_Units_Library-2.0.0",
-        "SysML_Analysis_Library-2.0.0",
-        "SysML_Cause_and_Effect_Library-2.0.0",
-        "SysML_Geometry_Library-2.0.0",
-        "SysML_Metadata_Library-2.0.0",
-        "SysML_Requirement_Derivation_Library-2.0.0",
+        "Kernel_Semantic_Library-1.1.0-dev.20260501",
+        "Kernel_Data_Type_Library-1.1.0-dev.20260501",
+        "Kernel_Function_Library-1.1.0-dev.20260501",
+        "SysML_Systems_Library-2.1.0-dev.20260501",
+        "SysML_Quantities_and_Units_Library-2.1.0-dev.20260501",
+        "SysML_Analysis_Library-2.1.0-dev.20260501",
+        "SysML_Cause_and_Effect_Library-2.1.0-dev.20260501",
+        "SysML_Geometry_Library-2.1.0-dev.20260501",
+        "SysML_Metadata_Library-2.1.0-dev.20260501",
+        "SysML_Requirement_Derivation_Library-2.1.0-dev.20260501",
     ] {
         std::fs::create_dir_all(root.join(name)).unwrap();
     }
     std::fs::write(
-        root.join("SysML_Systems_Library-2.0.0/Systems.sysml"),
+        root.join("SysML_Systems_Library-2.1.0-dev.20260501/Systems.sysml"),
         "package Systems { part def SystemThing; }",
     )
     .unwrap();
     std::fs::write(
-        root.join("SysML_Analysis_Library-2.0.0/Analysis.sysml"),
+        root.join("SysML_Analysis_Library-2.1.0-dev.20260501/Analysis.sysml"),
         "package Analysis { part def AnalysisThing; }",
     )
     .unwrap();
@@ -310,7 +372,8 @@ fn a_standard_library_document_shared_by_two_projects_answers_editor_requests() 
     let stdlib = temp.path().join("stdlib");
     std::fs::create_dir_all(&repo).unwrap();
     fake_stdlib(&stdlib);
-    let usage = serde_json::json!([{"resource":SYSTEMS_RESOURCE,"versionConstraint":"2.0.0"}]);
+    let usage =
+        serde_json::json!([{"resource":SYSTEMS_RESOURCE,"versionConstraint":"2.1.0-dev.20260501"}]);
     let mut uses = Vec::new();
     for project in ["a", "b"] {
         let root = repo.join(project);
@@ -325,7 +388,7 @@ fn a_standard_library_document_shared_by_two_projects_answers_editor_requests() 
         stdlib
             .canonicalize()
             .unwrap()
-            .join("SysML_Systems_Library-2.0.0/Systems.sysml"),
+            .join("SysML_Systems_Library-2.1.0-dev.20260501/Systems.sysml"),
     )
     .unwrap();
 

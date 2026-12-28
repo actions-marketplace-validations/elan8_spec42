@@ -160,13 +160,22 @@ impl<D> SemanticModel<D> {
         ) {
             return self.query_outcome(QueryAnswer::Unsupported);
         }
-        let members = self
-            .effective_usage_members(view_id)
-            .into_iter()
-            .filter(|member| {
-                self.effective_membership_role(*member)
-                    == Some(crate::MembershipRole::ViewRendering)
-            });
+        let is_rendering = |member: &DeclarationId| {
+            self.effective_membership_role(*member) == Some(crate::MembershipRole::ViewRendering)
+        };
+        let mut members = self
+            .child_declarations(view_id)
+            .iter()
+            .copied()
+            .filter(is_rendering)
+            .collect::<Vec<_>>();
+        if members.is_empty() {
+            members.extend(
+                self.effective_usage_members(view_id)
+                    .into_iter()
+                    .filter(is_rendering),
+            );
+        }
         let mut renderings = Vec::new();
         let mut unsettled = false;
         let mut ambiguous = false;
@@ -182,7 +191,7 @@ impl<D> SemanticModel<D> {
             let referenced = match self
                 .storage
                 .declaration_facts(member)
-                .and_then(|facts| facts.view_rendering_reference)
+                .and_then(|facts| facts.rare().view_rendering_reference)
             {
                 None => vec![member],
                 Some(reference) => match self.resolution.outcome(reference) {
@@ -822,10 +831,9 @@ impl<D> SemanticModel<D> {
         &self,
         annotated_element: DeclarationId,
     ) -> std::collections::BTreeSet<DeclarationId> {
-        self.storage
-            .metadata_annotations
-            .iter()
-            .filter(|record| record.annotated_element == annotated_element)
+        self.metadata_annotation_index()
+            .owned_by(annotated_element)
+            .filter_map(|position| self.storage.metadata_annotations.get(position))
             .filter_map(|record| {
                 self.outgoing_reference_ids(record.annotation)
                     .iter()

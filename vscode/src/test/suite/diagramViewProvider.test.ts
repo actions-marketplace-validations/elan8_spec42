@@ -12,7 +12,7 @@ const reference = (name: string) => ({ kind: "qualified-name" as const, document
 function ready(name = "first", version = "1"): DiagramPresentationResult {
   return {
     state: "ready", semanticStateVersion: version, modelDigest: "model", selectedHandle: name,
-    selection: { kind: "general-view", reference: reference(name) }, durationUs: 10, expanded: [],
+    selection: { kind: "general-view", reference: reference(name) }, durationUs: 10, expanded: [], nonstandardViews: [],
     views: ["first", "second"].map((name) => ({ handle: name, kind: "general-view", reference: reference(name), name, namespace: "P", source: { uri, range: { startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 10 } } })),
     productJson: JSON.stringify({
       schemaVersion: DIAGRAM_PRODUCT_SCHEMA_VERSION, modelDigest: "model",
@@ -38,6 +38,8 @@ async function until(condition: () => boolean): Promise<void> {
 class Harness {
   readonly messages: Array<{ type: string; selectedHandle?: string; error?: string; header?: string }> = [];
   readonly requests: DiagramPresentationParams[] = [];
+  /** Every method the provider sent, whatever it was. */
+  readonly methods: string[] = [];
   private readonly notifications = new Map<string, () => void>();
   private stateListener: ((event: { newState: State }) => void) | undefined;
   private readonly client;
@@ -50,6 +52,7 @@ class Harness {
       onNotification: (method: string, listener: () => void) => { this.notifications.set(method, listener); return new vscode.Disposable(() => this.notifications.delete(method)); },
       onDidChangeState: (listener: (event: { newState: State }) => void) => { this.stateListener = listener; return new vscode.Disposable(() => { this.stateListener = undefined; }); },
       sendRequest: async (method: string, params: DiagramPresentationParams) => {
+        this.methods.push(method);
         assert.equal(method, "spec42/diagramPresentation", "catalog and product use one request");
         this.requests.push(params);
         return this.handler(params);
@@ -77,6 +80,14 @@ describe("diagram presentation lifecycle", () => {
   let harness: Harness;
   beforeEach(() => { harness = new Harness(); });
   afterEach(() => harness.dispose());
+
+  it("draws a view read-only: no edits are offered and no saved layout is read", async () => {
+    harness.refresh();
+    await until(() => harness.renders() === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepStrictEqual([...new Set(harness.methods)], ["spec42/diagramPresentation"]);
+    assert.ok(!harness.messages.some((message) => message.type === "tableEditAffordances"));
+  });
 
   it("waits for a completion wake without polling or opening a source editor", async () => {
     let opened = 0;
@@ -108,9 +119,9 @@ describe("diagram presentation lifecycle", () => {
   });
 
   it("refreshes an empty catalog after a same-digest lifecycle completion", async () => {
-    harness.handler = async () => ({ state: "empty", semanticStateVersion: "1", modelDigest: "model" });
+    harness.handler = async () => ({ state: "empty", semanticStateVersion: "1", modelDigest: "model", nonstandardViews: [] });
     harness.refresh();
-    await until(() => harness.messages.some((message) => message.header?.startsWith("No views are available")));
+    await until(() => harness.messages.some((message) => message.header?.startsWith("The model declares no views yet")));
     harness.handler = async () => ready("first", "2");
     harness.wake();
     await until(() => harness.renders("first") === 1);
@@ -178,22 +189,46 @@ describe("diagram view title actions", () => {
   let harness: Harness;
   beforeEach(() => { harness = new Harness(); });
   afterEach(() => harness.dispose());
-  const actions = () => (harness.provider as unknown as { actionContext?: { hasFrame: boolean; canGoToDefinition: boolean } }).actionContext;
+  const actions = () => (harness.provider as unknown as { actionContext?: { hasFrame: boolean; canGoToDefinition: boolean; canAddView: boolean } }).actionContext;
 
   it("enables export once a frame exists and definition navigation only while it is current", async () => {
     harness.handler = async () => ({ state: "updating", semanticStateVersion: "1" });
     harness.refresh();
     await until(() => actions() !== undefined);
-    assert.deepStrictEqual(actions(), { hasFrame: false, canGoToDefinition: false });
+    assert.deepStrictEqual(actions(), { hasFrame: false, canGoToDefinition: false, canAddView: false });
     harness.handler = async () => ready();
     harness.wake();
     await until(() => harness.renders() === 1);
-    assert.deepStrictEqual(actions(), { hasFrame: true, canGoToDefinition: true });
+    assert.deepStrictEqual(actions(), { hasFrame: true, canGoToDefinition: true, canAddView: false });
     // A retained frame stays exportable while the next publication is being built.
     harness.handler = async () => ({ state: "updating", semanticStateVersion: "2" });
     harness.wake();
     await until(() => actions()?.canGoToDefinition === false);
-    assert.deepStrictEqual(actions(), { hasFrame: true, canGoToDefinition: false });
+    assert.deepStrictEqual(actions(), { hasFrame: true, canGoToDefinition: false, canAddView: false });
+  });
+
+  it("offers Add View to Model only while a default view is selected", async () => {
+    const defaultView = (): DiagramPresentationResult => {
+      const result = ready() as Extract<DiagramPresentationResult, { state: "ready" }>;
+      const reference = { kind: "default-view" as const, document: uri };
+      const product = JSON.parse(result.productJson);
+      product.references = [{ kind: "default-view", document: 0 }];
+      product.selectedView.name = "General View";
+      return {
+        ...result, selectedHandle: "default",
+        selection: { kind: "general-view", reference },
+        views: [...result.views, { handle: "default", kind: "general-view", reference, name: "General View", namespace: null, source: result.views[0].source }],
+        productJson: JSON.stringify(product),
+      };
+    };
+    harness.handler = async () => defaultView();
+    harness.refresh();
+    await until(() => harness.renders() === 1);
+    assert.deepStrictEqual(actions(), { hasFrame: true, canGoToDefinition: false, canAddView: true });
+    harness.handler = async () => ready("second", "2");
+    harness.wake();
+    await until(() => harness.renders() === 2);
+    assert.deepStrictEqual(actions(), { hasFrame: true, canGoToDefinition: true, canAddView: false });
   });
 
   it("fits the view and exports the format chosen in the quick pick", async () => {
@@ -238,5 +273,11 @@ describe("diagram view title actions", () => {
     assert.equal(command("spec42.diagram.home").icon, "$(home)");
     assert.equal(command("spec42.diagram.goToDefinition").enablement, "spec42.diagram.canGoToDefinition");
     assert.equal(command("spec42.diagram.export").enablement, "spec42.diagram.hasFrame");
+    // Add View to Model shows only while a default view is selected.
+    assert.equal(command("spec42.diagram.addViewToModel").enablement, "spec42.diagram.canAddView");
+    assert.deepStrictEqual(
+      manifest.contributes.menus["view/title"].find((entry) => entry.command === "spec42.diagram.addViewToModel"),
+      { command: "spec42.diagram.addViewToModel", when: "view == spec42DiagramView && spec42.diagram.canAddView", group: "navigation@0" },
+    );
   });
 });

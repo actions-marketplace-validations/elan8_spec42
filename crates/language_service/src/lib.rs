@@ -9,25 +9,27 @@ pub mod formatting;
 pub mod keywords;
 pub mod library_search;
 pub mod lookup;
+pub mod model_editing;
 pub mod navigation;
 mod outline;
 pub mod presentation_hover;
 pub mod references;
 pub mod rename;
 mod source_display;
+mod source_edit;
 pub mod symbol;
 pub mod text;
 pub mod uri;
+pub mod view_actions;
 pub mod workspace;
 pub mod workspace_symbols;
 
 pub use code_actions::{
-    explicit_redefinition_quick_fix, fix_all_missing_imports, reference_quick_fixes,
-    resolve_completion_import,
+    add_default_view, explicit_redefinition_quick_fix, fix_all_missing_imports,
+    reference_quick_fixes, resolve_completion_import,
 };
 pub use completion::{
-    complete, completion_edit_shape, detect_completion_context, CompletionContext,
-    ATTRIBUTE_TYPE_LOOKUP_KINDS, PART_TYPE_LOOKUP_KINDS, PORT_TYPE_LOOKUP_KINDS,
+    complete, completion_edit_shape, detect_completion_context, slot_type_kinds, CompletionContext,
 };
 pub use dto::{
     CompletionItemDto, CompletionItemKindDto, CompletionResult, DefinitionResult, FoldingRangeDto,

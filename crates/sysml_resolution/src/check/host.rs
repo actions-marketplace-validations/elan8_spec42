@@ -37,6 +37,7 @@ use crate::model::AuthoredReferenceId;
 use crate::model::DeclarationId;
 use crate::model::DeclarationKind;
 use crate::model::DocumentIdx;
+use crate::model::NameId;
 use crate::model::ReferenceKind;
 use crate::resolve::results::ResolutionError;
 use crate::resolve::results::ResolutionStatus;
@@ -99,12 +100,33 @@ pub(crate) fn is_state_kind(kind: DeclarationKind) -> bool {
 
 /// Whether a declaration kind states behavior a `perform` or a succession can name.
 ///
+/// That is an `ActionDefinition` or `ActionUsage` or one of their specializations: SysML makes a
+/// calculation an action, a case (analysis, verification or use case) a calculation, a state an
+/// action, a transition an action usage, and a flow connection an action usage as well.
+///
 /// The control nodes are included because a succession legitimately sequences them: `first decide
 /// d then merge m;` relates two nodes that are steps, not action usages.
 pub(crate) fn is_action_kind(kind: DeclarationKind) -> bool {
     matches!(
         kind,
-        DeclarationKind::ActionDefinition
+        DeclarationKind::CalcDefinition
+            | DeclarationKind::CalcUsage
+            | DeclarationKind::CaseDefinition
+            | DeclarationKind::CaseUsage
+            | DeclarationKind::AnalysisCaseDefinition
+            | DeclarationKind::AnalysisCaseUsage
+            | DeclarationKind::VerificationCaseDefinition
+            | DeclarationKind::VerificationCaseUsage
+            | DeclarationKind::UseCaseDefinition
+            | DeclarationKind::UseCaseUsage
+            | DeclarationKind::StateDefinition
+            | DeclarationKind::StateUsage
+            | DeclarationKind::ExhibitStateUsage
+            | DeclarationKind::Transition
+            | DeclarationKind::Flow
+            | DeclarationKind::SuccessionFlow
+            | DeclarationKind::FlowDefinition
+            | DeclarationKind::ActionDefinition
             | DeclarationKind::ActionUsage
             | DeclarationKind::AcceptActionUsage
             | DeclarationKind::SendActionUsage
@@ -237,14 +259,15 @@ impl<D> SemanticModel<D> {
         &self,
         document: DocumentIdx,
         declared: &[DeclarationId],
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
         self.collect_connection_structure(declared, diagnostics)?;
         self.collect_behavior_structure(declared, diagnostics)?;
         self.collect_requirement_case_structure(declared, diagnostics)?;
-        self.collect_view_structure(document, declared, diagnostics)?;
+        self.collect_view_structure(document, declared, buckets, diagnostics)?;
         self.collect_declaration_rules(document, declared, diagnostics)?;
-        self.collect_inherited_value_rules(document, diagnostics)?;
+        self.collect_inherited_value_rules(document, buckets, diagnostics)?;
         self.collect_analysis_status(declared, diagnostics)?;
         Ok(())
     }
@@ -394,6 +417,7 @@ impl<D> SemanticModel<D> {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
         let model = queries.model();
+        let mut named: Vec<(NameId, usize, DeclarationId)> = Vec::new();
         for owner in declared.iter().copied() {
             let owner_kind = model
                 .kind_of(owner)
@@ -412,8 +436,8 @@ impl<D> SemanticModel<D> {
             }
             let owned = model.child_declarations(owner);
             let inherited = queries.members(owner);
-            let mut by_identifier: BTreeMap<&str, Vec<DeclarationId>> = BTreeMap::new();
-            for child in owned.iter().chain(inherited.iter()) {
+            named.clear();
+            for (position, child) in owned.iter().chain(inherited.iter()).enumerate() {
                 let declaration = model
                     .storage
                     .declaration(*child)
@@ -436,14 +460,30 @@ impl<D> SemanticModel<D> {
                         | crate::resolve::results::EffectiveNameOutcome::Unresolved
                         | crate::resolve::results::EffectiveNameOutcome::NonConverged => None,
                     })
-                    .filter_map(|name| model.storage.symbol(name))
                 {
-                    let entry = by_identifier.entry(name).or_default();
-                    if !entry.contains(child) {
-                        entry.push(*child);
-                    }
+                    named.push((name, position, *child));
                 }
             }
+            named.sort_unstable();
+            let mut by_identifier = Vec::new();
+            for run in named.chunk_by(|left, right| left.0 == right.0) {
+                if run.len() < 2 {
+                    continue;
+                }
+                let mut members = Vec::new();
+                for (_, _, child) in run {
+                    if !members.contains(child) {
+                        members.push(*child);
+                    }
+                }
+                if members.len() < 2 {
+                    continue;
+                }
+                if let Some(name) = model.storage.symbol(run[0].0) {
+                    by_identifier.push((name, members));
+                }
+            }
+            by_identifier.sort_unstable_by(|left, right| left.0.cmp(right.0));
             let document = model
                 .storage
                 .declaration(owner)
@@ -453,9 +493,6 @@ impl<D> SemanticModel<D> {
             let mut reported = BTreeSet::new();
             let mut value_pairs = BTreeSet::new();
             for (name, mut members) in by_identifier {
-                if members.len() < 2 {
-                    continue;
-                }
                 // Inherited memberships precede owned ones so an owned collision is reported
                 // on the later owned member, regardless of either source's declaration order.
                 members.sort_by_key(|member| {
@@ -1008,8 +1045,6 @@ impl<D> SemanticModel<D> {
         declared: &[DeclarationId],
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
-        let mut initial_by_context: BTreeMap<DeclarationId, Vec<DeclarationId>> = BTreeMap::new();
-
         for id in declared.iter().copied() {
             let kind = self.kind_of(id).ok_or(ResolutionError::InvalidStorage)?;
             self.collect_succession_guard(id, diagnostics)?;
@@ -1073,9 +1108,6 @@ impl<D> SemanticModel<D> {
                             ),
                             Some((target, RELATED_TARGET)),
                         )?);
-                    }
-                    if let Some(context) = self.enclosing(id, is_state_kind) {
-                        initial_by_context.entry(context).or_default().push(id);
                     }
                 }
                 DeclarationKind::Succession => {
@@ -1147,7 +1179,6 @@ impl<D> SemanticModel<D> {
             }
         }
 
-        self.collect_state_machine_shape(declared, &initial_by_context, diagnostics)?;
         Ok(())
     }
 
@@ -1185,7 +1216,7 @@ impl<D> SemanticModel<D> {
         if let Some(implicit) = self
             .storage
             .declaration_facts(id)
-            .and_then(|facts| facts.implicit_transition_source)
+            .and_then(|facts| facts.rare().implicit_transition_source)
         {
             source.push(implicit);
         }
@@ -1310,59 +1341,6 @@ impl<D> SemanticModel<D> {
                 ]);
                 diagnostics.push(diagnostic);
             }
-        }
-        Ok(())
-    }
-
-    /// The cardinality and completeness rules of each state definition in `document`.
-    pub(crate) fn collect_state_machine_shape(
-        &self,
-        declared: &[DeclarationId],
-        initial_by_context: &BTreeMap<DeclarationId, Vec<DeclarationId>>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Result<(), ResolutionError> {
-        // The cardinality of initial transitions is deliberately not reported. The pinned parser
-        // gives a bare `then <state>;` initial marker and a `then <state>;` continuation after a
-        // nested state the same shape, so both lower as an initial-state declaration, and counting
-        // them would report an ordinary continuation as a second initial transition. Distinguishing
-        // them needs a parser fact this publication does not have.
-        for id in declared.iter().copied() {
-            if self.kind_of(id) != Some(DeclarationKind::StateDefinition) {
-                continue;
-            }
-            if self.storage.declaration_facts(id).is_some_and(|facts| {
-                facts
-                    .modifiers
-                    .effectively_abstract(DeclarationKind::StateDefinition)
-            }) {
-                continue;
-            }
-            let states = self
-                .child_declarations(id)
-                .iter()
-                .filter(|child| {
-                    matches!(
-                        self.kind_of(**child),
-                        Some(DeclarationKind::StateUsage | DeclarationKind::ExhibitStateUsage)
-                    )
-                })
-                .count();
-            if states == 0 {
-                continue;
-            }
-            if !initial_by_context.contains_key(&id) {
-                diagnostics.push(self.declaration_message_diagnostic(
-                    id,
-                    DiagnosticCode::MissingInitialState,
-                    DiagnosticSeverity::Information,
-                    Some(format!(
-                        "State definition '{}' owns states but declares no initial transition.",
-                        self.display_name(id)
-                    )),
-                )?);
-            }
-            // SysML 7.18.2-3 permits state behavior without a transition to `done`.
-            // A finality indicator is optional even when there is no transition cycle.
         }
         Ok(())
     }
@@ -1653,6 +1631,7 @@ impl<D> SemanticModel<D> {
         &self,
         document: DocumentIdx,
         declared: &[DeclarationId],
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
         for id in declared.iter().copied() {
@@ -1721,7 +1700,7 @@ impl<D> SemanticModel<D> {
                         if let Some(reference_id) = self
                             .storage
                             .declaration_facts(id)
-                            .and_then(|facts| facts.view_rendering_reference)
+                            .and_then(|facts| facts.rare().view_rendering_reference)
                         {
                             if let Some(target) = self.settled_target(reference_id) {
                                 if self.kind_of(target) != Some(DeclarationKind::RenderingUsage) {
@@ -1758,15 +1737,8 @@ impl<D> SemanticModel<D> {
             }
         }
 
-        for record in self.storage.documentation.iter() {
+        for &record in buckets.documentation {
             if record.form != AnnotationForm::TextualRepresentation || record.language.is_some() {
-                continue;
-            }
-            let declaration = self
-                .storage
-                .declaration(record.element)
-                .ok_or(ResolutionError::InvalidStorage)?;
-            if declaration.document != document {
                 continue;
             }
             diagnostics.push(Diagnostic {
@@ -2020,9 +1992,10 @@ impl<D> SemanticModel<D> {
     pub(crate) fn collect_inherited_value_rules(
         &self,
         document: DocumentIdx,
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
-        for relationship in self.resolution.implied_relationships.iter() {
+        for &relationship in buckets.implied_relationships {
             if relationship.kind == ReferenceKind::Redefinition {
                 self.collect_inherited_value_pair(
                     relationship.source,
@@ -2200,6 +2173,28 @@ impl<D> SemanticModel<D> {
     // Analysis status
     // ------------------------------------------------------------------------------------------
 
+    fn required_constraint_label(&self, id: DeclarationId) -> Option<String> {
+        if self.kind_of(id) != Some(DeclarationKind::RequireConstraintUsage) {
+            return None;
+        }
+        let name = |id| {
+            let declaration = self.storage.declaration(id)?;
+            let name = declaration
+                .name
+                .resolved()
+                .or_else(|| self.storage.declaration_facts(id)?.short_name.resolved())?;
+            self.storage.symbol(name)
+        };
+        let mut label = "Required constraint".to_owned();
+        if let Some(constraint) = name(id) {
+            label = format!("{label} '{constraint}'");
+        }
+        if let Some(requirement) = self.enclosing(id, is_requirement_kind).and_then(name) {
+            label = format!("{label} in requirement '{requirement}'");
+        }
+        Some(label)
+    }
+
     /// Reports the settled verdict of an authored analysis, and the analyses that could not settle.
     ///
     /// Authored failures are reported at their declaration. A concrete false verdict after
@@ -2222,14 +2217,14 @@ impl<D> SemanticModel<D> {
             match self.evaluation_for(id) {
                 EvaluationState::Literal(EvaluatedScalar::Boolean(false))
                 | EvaluationState::Evaluated(EvaluatedScalar::Boolean(false)) => {
+                    let label = self.required_constraint_label(id).unwrap_or_else(|| {
+                        format!("Analysis constraint on '{}'", self.display_name(id))
+                    });
                     diagnostics.push(self.declaration_message_diagnostic(
                         id,
                         DiagnosticCode::AnalysisConstraintFailed,
                         DiagnosticSeverity::Warning,
-                        Some(format!(
-                            "Analysis constraint on '{}' evaluated to false.",
-                            self.display_name(id)
-                        )),
+                        Some(format!("{label} evaluated to false.")),
                     )?);
                 }
                 EvaluationState::Failed(failure) => {
@@ -2255,7 +2250,7 @@ impl<D> SemanticModel<D> {
                 .range((context, DeclarationId(0))..=(context, DeclarationId(u32::MAX)))
             {
                 if !matches!(
-                    contextual.evaluation,
+                    contextual.evaluation(),
                     EvaluationState::Literal(EvaluatedScalar::Boolean(false))
                         | EvaluationState::Evaluated(EvaluatedScalar::Boolean(false))
                 ) || !self.authors_an_analysis(contextual.authored)
@@ -2268,13 +2263,17 @@ impl<D> SemanticModel<D> {
                 {
                     continue;
                 }
+                let label = self
+                    .required_constraint_label(contextual.authored)
+                    .unwrap_or_else(|| {
+                        format!("Constraint '{}'", self.display_name(contextual.authored))
+                    });
                 let mut diagnostic = self.declaration_message_diagnostic(
                     context,
                     DiagnosticCode::AnalysisConstraintFailed,
                     DiagnosticSeverity::Warning,
                     Some(format!(
-                        "Constraint '{}' evaluated to false in '{}'.",
-                        self.display_name(contextual.authored),
+                        "{label} evaluated to false in '{}'.",
                         self.display_name(context)
                     )),
                 )?;
@@ -2305,6 +2304,7 @@ impl<D> SemanticModel<D> {
         document: DocumentIdx,
         already: usize,
         availability: sysml_contract::StandardLibraryAvailability,
+        buckets: &crate::check::DocumentCheckBuckets<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
         if availability == sysml_contract::StandardLibraryAvailability::Available {
@@ -2332,18 +2332,10 @@ impl<D> SemanticModel<D> {
         // Reported at the first import the document authored: that is the declaration a reader
         // would add a library for. A document with no import states no external dependency.
         let mut first: Option<(TextRange, DeclarationId)> = None;
-        for (index, reference) in self.storage.references.iter().enumerate() {
+        for &(_, reference) in buckets.references {
             if reference.import.is_none() {
                 continue;
             }
-            let source = self
-                .storage
-                .declaration(reference.source)
-                .ok_or(ResolutionError::InvalidStorage)?;
-            if source.document != document {
-                continue;
-            }
-            let _ = index;
             let range = document_range(&self.storage, document, &reference.span)?;
             if first.is_none_or(|(current, _)| range < current) {
                 first = Some((range, reference.source));
@@ -2392,14 +2384,10 @@ impl<D> SemanticModel<D> {
                     | DeclarationKind::AssertConstraintUsage
                     | DeclarationKind::RequireConstraintUsage
             )
-        }) && {
-            // A constraint's body expression is its result expression, which owns the
-            // evaluation; `evaluation_for` reads it through the same bridge.
-            let value = self.value_expression(id);
-            self.storage
-                .evaluation_facts
-                .iter()
-                .any(|fact| fact.declaration == id || Some(fact.declaration) == value)
-        }
+        })
+            // Every declaration that authored an expression has a row, and only those do. A
+            // constraint's body expression is its result expression, which owns the evaluation;
+            // `body` and `evaluation_for` read it through the same bridge.
+            && self.resolved_expressions.body(id).is_some()
     }
 }

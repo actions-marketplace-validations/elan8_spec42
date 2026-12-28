@@ -32,7 +32,7 @@ use crate::model::resolver::SemanticModel;
 use crate::model::DeclarationId;
 use crate::model::DeclarationKind;
 use crate::model::ReferenceKind;
-use crate::resolve::end_features::cross_feature_of;
+use crate::resolve::end_features::cross_feature_of_with_outgoing;
 use crate::resolve::end_features::CrossFeature;
 use crate::resolve::results::ResolutionError;
 use crate::resolve::results::ResolutionStatus;
@@ -61,7 +61,7 @@ impl<D> SemanticModel<D> {
             if facts.modifiers.end
                 && facts
                     .multiplicity
-                    .as_ref()
+                    .as_deref()
                     .and_then(Self::literal_bounds)
                     .is_some_and(|bounds| bounds != (1, Some(1)))
             {
@@ -73,7 +73,11 @@ impl<D> SemanticModel<D> {
             }
 
             // KerML 8.3.4.9.2 `validateFlowPayloadFeature`.
-            if facts.payload_feature_count.is_some_and(|count| count > 1) {
+            if facts
+                .rare()
+                .payload_feature_count
+                .is_some_and(|count| count > 1)
+            {
                 diagnostics.push(self.declaration_diagnostic(
                     id,
                     DiagnosticCode::FlowMultiplePayloadFeatures,
@@ -189,7 +193,7 @@ impl<D> SemanticModel<D> {
 
     /// KerML 8.3.3.3.4 `validateFeatureCrossFeatureType` and
     /// `validateFeatureCrossFeatureSpecialization` over the canonical `Feature::crossFeature`
-    /// ([`cross_feature_of`]), as the Pilot's `KerMLValidator.checkFeature` evaluates them:
+    /// ([`cross_feature_of_with_outgoing`]), as the Pilot's `KerMLValidator.checkFeature` evaluates them:
     ///
     /// - the cross feature has the same `type` set as the feature;
     /// - the cross feature specializes the cross feature of every Feature the feature redefines,
@@ -204,8 +208,12 @@ impl<D> SemanticModel<D> {
         id: DeclarationId,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), ResolutionError> {
-        let CrossFeature::Resolved(cross) =
-            cross_feature_of(&self.storage, &self.resolution.member_access_paths, id)?
+        let CrossFeature::Resolved(cross) = cross_feature_of_with_outgoing(
+            &self.storage,
+            &self.resolution.member_access_paths,
+            id,
+            self.outgoing_reference_ids(id),
+        )?
         else {
             return Ok(());
         };
@@ -225,10 +233,11 @@ impl<D> SemanticModel<D> {
         self.collect_redefined_members(id, &mut redefined);
         let mut specializes_all = Some(true);
         for redefined in redefined {
-            match cross_feature_of(
+            match cross_feature_of_with_outgoing(
                 &self.storage,
                 &self.resolution.member_access_paths,
                 redefined,
+                self.outgoing_reference_ids(redefined),
             )? {
                 CrossFeature::Resolved(general) => {
                     if self.specialization_hierarchy_is_unsettled(cross) {

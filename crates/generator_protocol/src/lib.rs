@@ -623,6 +623,8 @@ pub enum RelationshipKind {
     TypeFeaturing,
     Unioning,
     VerifyRequirementTarget,
+    Verify,
+    NotSatisfy,
     /// A value this Spec42 produced that the enumeration above does not name.
     ///
     /// Carrying it explicitly means a guest can tell "I have never heard of this"
@@ -709,6 +711,8 @@ impl RelationshipKind {
             Self::TypeFeaturing => "typeFeaturing",
             Self::Unioning => "unioning",
             Self::VerifyRequirementTarget => "verifyRequirementTarget",
+            Self::Verify => "verify",
+            Self::NotSatisfy => "not-satisfy",
             Self::Unrecognized(value) => value,
         }
     }
@@ -790,6 +794,8 @@ impl RelationshipKind {
             "typeFeaturing" => Self::TypeFeaturing,
             "unioning" => Self::Unioning,
             "verifyRequirementTarget" => Self::VerifyRequirementTarget,
+            "verify" => Self::Verify,
+            "not-satisfy" => Self::NotSatisfy,
             other => Self::Unrecognized(other.to_owned()),
         }
     }
@@ -1179,6 +1185,9 @@ pub enum DiagramSemanticReference {
         ordinal: u32,
         source_domain: DiagramSourceDomain,
     },
+    /// A view the model does not author: the default view Spec42 offers for a workspace document,
+    /// which exposes the document's named top-level members. Its kind is the view summary's.
+    DefaultView { document: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -1239,6 +1248,58 @@ pub enum DiagramIncompleteReason {
     SequenceContentOmitted {
         elements: Vec<DiagramOccurrenceIdentity>,
     },
+    ViewRenderingUnresolved,
+    ViewRenderingAmbiguous,
+    ViewRenderingUnsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagramRenderingKind {
+    ElementTable,
+    InterconnectionDiagram,
+    TreeDiagram,
+    TextualNotation,
+    RelationshipMatrix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum DiagramRendering {
+    Supported {
+        target: DiagramSemanticReference,
+        kind: DiagramRenderingKind,
+    },
+    Unsupported {
+        target: DiagramSemanticReference,
+        kind: Option<DiagramRenderingKind>,
+    },
+    Matrix {
+        target: DiagramSemanticReference,
+        selection: DiagramMatrixSelection,
+    },
+    Unresolved,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct DiagramMatrixSelection {
+    pub relationship: DiagramMatrixRelationship,
+    pub rows: DiagramMatrixRows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagramMatrixRelationship {
+    Satisfaction,
+    Verification,
+    Derivation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagramMatrixRows {
+    Source,
+    Target,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -1268,6 +1329,13 @@ pub struct DiagramElement {
     /// Canonical effective name for display; authored names and their provenance remain in
     /// the semantic publication. An unnamed redefinition can therefore have a display name.
     pub name: Option<String>,
+    /// The authored result expression of an anonymous required constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_constraint_text: Option<String>,
+    /// A use case's objective for its `objective` compartment: the objective's documentation,
+    /// else its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_text: Option<String>,
     /// Authored FeatureTyping for compact labels; not the effective-type closure.
     pub typing: DiagramElementTyping,
     pub owner: Option<DiagramOccurrenceIdentity>,
@@ -1473,8 +1541,7 @@ pub enum DiagramGridLayout {
 pub struct DiagramGridCell {
     pub row: DiagramOccurrenceIdentity,
     pub column: DiagramOccurrenceIdentity,
-    pub origin: DiagramOccurrenceIdentity,
-    pub kind: DiagramEdgeKind,
+    pub edge: u32,
 }
 
 /// Connectors whose ports belong to one family of related port definitions.
@@ -1603,6 +1670,34 @@ pub struct DiagramViewProjection {
     pub edges: Vec<DiagramEdge>,
     pub metadata: DiagramViewMetadata,
     pub scene: DiagramScene,
+    pub rendering: Option<DiagramRendering>,
+    pub element_table: Option<DiagramElementTable>,
+    pub textual_notation: Option<String>,
+    pub interconnection_metadata: Option<DiagramViewMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct DiagramElementTable {
+    pub columns: Vec<DiagramTableColumn>,
+    pub rows: Vec<DiagramTableRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum DiagramTableColumn {
+    Identifier,
+    Name,
+    Documentation,
+    View {
+        view: DiagramSemanticReference,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct DiagramTableRow {
+    pub element: DiagramSemanticReference,
+    pub source: SourceReference,
+    pub cells: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -1797,7 +1892,7 @@ mod tests {
     #[test]
     fn the_wire_schema_fingerprint_is_pinned() {
         assert_eq!(
-            SCHEMA_FINGERPRINT, 0x748412de5667fe3c,
+            SCHEMA_FINGERPRINT, 0x1b1098f7493f40a4,
             "the generator wire schema changed; every guest must be rebuilt"
         );
     }
@@ -1805,7 +1900,7 @@ mod tests {
     #[test]
     fn the_compatibility_token_is_pinned() {
         assert_eq!(
-            COMPATIBILITY_TOKEN, 0x429556ffc491fc61,
+            COMPATIBILITY_TOKEN, 0x9dda519780e072d4,
             "the generator ABI contract changed; every guest must be rebuilt"
         );
     }

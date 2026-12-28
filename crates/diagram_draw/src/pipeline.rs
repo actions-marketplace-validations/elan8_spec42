@@ -120,6 +120,129 @@ pub fn render_svg_from_payload_with_theme(
     render_svg_from_payload_with_options(payload, theme, width, height, None)
 }
 
+/// A drawing with the reader's manual positions applied, and each node's frame, both keyed by
+/// the product's presentation keys.
+pub struct ManualLayoutDrawing {
+    pub svg: String,
+    /// Empty for a view kind that does not take manual positions.
+    pub frames: std::collections::BTreeMap<String, crate::manual_layout::NodeFrame>,
+}
+
+/// Draw with `positions`, keyed by presentation key and relative to each node's drawn parent.
+/// Only a general view takes manual positions; other kinds draw as laid out.
+pub fn render_svg_with_manual_layout(
+    payload: &Value,
+    theme: &Theme,
+    width: f64,
+    height: f64,
+    disclosure: Option<&DisclosureState>,
+    positions: &std::collections::BTreeMap<String, crate::manual_layout::ManualPosition>,
+) -> Result<ManualLayoutDrawing, PipelineError> {
+    let draw_input = draw_input_from_payload_with_disclosure(payload, disclosure)?;
+    let Some(arranged) = arrange(payload, &draw_input, positions)? else {
+        let svg =
+            crate::draw_input::render_svg_from_json_with_theme(&draw_input, theme, width, height)?;
+        return Ok(ManualLayoutDrawing {
+            svg,
+            frames: std::collections::BTreeMap::new(),
+        });
+    };
+    let scene = &arranged.scene;
+    // An empty view keeps the shared empty-state drawing.
+    let svg = match scene.view.as_str() {
+        _ if scene.nodes.is_empty() => {
+            crate::draw_input::render_svg_from_json_with_theme(&draw_input, theme, width, height)?
+        }
+        "interconnection-view" => {
+            crate::render_interconnection_view_svg(scene, theme, width, height)
+        }
+        "action-flow-view" => crate::render_action_flow_view_svg(scene, theme, width, height),
+        "state-transition-view" => {
+            crate::render_state_transition_view_svg(scene, theme, width, height)
+        }
+        _ => crate::render_general_view_svg(scene, theme, width, height),
+    };
+    Ok(ManualLayoutDrawing {
+        svg,
+        frames: arranged.frames,
+    })
+}
+
+/// A laid-out scene with the reader's manual positions applied, and each node's frame by
+/// presentation key.
+pub struct ArrangedScene {
+    pub scene: crate::types::LaidOutScene,
+    pub frames: std::collections::BTreeMap<String, crate::manual_layout::NodeFrame>,
+}
+
+/// Lay out `payload` and apply `positions`, keyed by presentation key and relative to each
+/// node's drawn parent. `None` for a view kind that takes no manual positions.
+pub fn scene_with_manual_layout(
+    payload: &Value,
+    disclosure: Option<&DisclosureState>,
+    positions: &std::collections::BTreeMap<String, crate::manual_layout::ManualPosition>,
+) -> Result<Option<ArrangedScene>, PipelineError> {
+    let draw_input = draw_input_from_payload_with_disclosure(payload, disclosure)?;
+    arrange(payload, &draw_input, positions)
+}
+
+fn arrange(
+    payload: &Value,
+    draw_input: &Value,
+    positions: &std::collections::BTreeMap<String, crate::manual_layout::ManualPosition>,
+) -> Result<Option<ArrangedScene>, PipelineError> {
+    use crate::json_util::{as_array, as_string, field};
+    let view = as_string(field(draw_input, "view"), "");
+    if ![
+        "general-view",
+        "interconnection-view",
+        "action-flow-view",
+        "state-transition-view",
+    ]
+    .contains(&view.as_str())
+    {
+        return Ok(None);
+    }
+    let mut scene: crate::types::LaidOutScene = serde_json::from_value(draw_input.clone())
+        .map_err(|error| PipelineError::InvalidPayload(error.to_string()))?;
+    // A drawn node is the product node its id indexes (`n:<index>`), or for a state vertex the
+    // one it records (`productNode`); a pseudostate draws no product node and cannot be moved.
+    let product = as_array(field(field(payload, "projection"), "nodes"));
+    let keys = scene
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let index = match node.id.strip_prefix("n:") {
+                Some(index) => index.parse::<usize>().ok()?,
+                None => node.attributes.get("productNode")?.as_u64()? as usize,
+            };
+            let key = as_string(field(product.get(index)?, "presentationKey"), "");
+            (!key.is_empty()).then(|| (node.id.clone(), key))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let ids = keys
+        .iter()
+        .map(|(id, key)| (key.as_str(), id.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let by_id = positions
+        .iter()
+        .filter_map(|(key, position)| Some((ids.get(key.as_str())?.clone(), *position)))
+        .collect();
+    crate::manual_layout::apply_manual_positions(&mut scene, &by_id);
+    // An action flow's parameter flows and successions are routed between parameter boxes.
+    if view == "action-flow-view" && !by_id.is_empty() {
+        crate::layout::reroute_action_flow_scene(&mut scene);
+    }
+    let frames = crate::manual_layout::node_frames(&scene)
+        .into_iter()
+        .filter_map(|(id, mut frame)| {
+            frame.parent = frame.parent.and_then(|parent| keys.get(&parent).cloned());
+            Some((keys.get(&id)?.clone(), frame))
+        })
+        .collect();
+    Ok(Some(ArrangedScene { scene, frames }))
+}
+
 pub fn render_svg_from_payload_with_options(
     payload: &Value,
     theme: &Theme,

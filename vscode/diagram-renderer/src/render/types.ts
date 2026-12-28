@@ -43,6 +43,13 @@ export type ViewportTransform = {x: number; y: number; k: number};
 export interface RenderOptions {
   viewport?: ViewportTransform;
   onNodeClick?: (node: PreparedNode) => void;
+  /**
+   * A node of a general view was dragged by (`dx`, `dy`) diagram units and dropped. Without it,
+   * nodes cannot be dragged.
+   */
+  onNodeMove?: (nodeId: string, dx: number, dy: number) => void;
+  /** Whether the drawn node with this id can be moved; without it, every drawn node can. */
+  canMoveNode?: (nodeId: string) => boolean;
   /** Browser view: load the members of the row with this key (they are not in the product). */
   loadBranch?: (key: string) => void;
   disclosure?: DisclosureActions;
@@ -68,6 +75,7 @@ export const NATIVE_DIAGRAM_VIEWS = new Set([
   "browser-view",
   "grid-view",
   "geometry-view",
+  "textual-notation",
 ]);
 
 export function isNativeDiagramView(view: string): boolean {

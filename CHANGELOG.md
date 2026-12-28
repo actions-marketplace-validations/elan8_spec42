@@ -7,6 +7,250 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.67.0]
+
+- **Upgrade notes.** Diagram products stay at schema 15 and the generator ABI is unchanged, so
+  generator plugins need no rebuild. Model export is still schema 2. For a requirement that redefines another
+  (`requirement r :>> r { ... }`, `requirement redefines r { ... }`) and for the requirements inside a `satisfy` body,
+  the usage now has an authored `redefinition` relationship where it had an implied `subsetting`, the features
+  redefined inside it resolve (they carry their `effective_name` and are listed as incoming relationships of the
+  feature they redefine), and their contextual evaluations can change. A consumer that counts relationships will see
+  more of them. The bundled standard library is still the OMG SysML v2
+  **2026-05** release, and the parser is revision 7f0befa.
+- **Linux builds run on Ubuntu 22.04 and Debian 12 again.** The 0.66.0 Linux server was built on
+  an Ubuntu 24.04 runner and needed glibc 2.39, so it did not start on Ubuntu 22.04, Debian 12 or
+  RHEL 9, and the VS Code extension bundles the same server. The Linux release is now built on
+  Ubuntu 22.04 and needs glibc 2.35 or later; the release job fails if a build ever needs a newer
+  glibc. This is stated in the getting-started guide.
+- **Valid models the OMG Pilot accepts are accepted.** A use case body takes `perform` (`perform
+  action brew : Brew;`, `perform brew;`) and `view` members, `expose` works in a `ref view` inside
+  a part usage, and a calc `return` can carry both a typing and a subsetting
+  (`return y : Real :> base = 2 * x;`, in either order). Views declared in a use case now appear in
+  the diagram list. A requirement that redefines another, and a `satisfy` body that narrows the
+  requirement it satisfies, can name the features of the requirement it redefines
+  (`requirement r :>> r { attribute :>> a = ...; }`), so the OMG Annex A vehicle model has three fewer
+  false `unresolved_reference` warnings (26 to 23). Across the 96 documents of the OMG examples
+  corpus nothing else changes.
+- **Faster `spec42 check` and `spec42 model-export` on large workspaces.** Annotation and
+  specialization lookups, name and scope indexes, per-document diagnostics, source loading and
+  parsing, and what a one-shot `spec42 check` keeps in memory were reworked, and declaration facts
+  and contextual expression rows are stored compactly. On generated workspaces measured with
+  release builds (a 1,024-file, 22 MiB workspace; a 4,097-file workspace with 131,072 metadata
+  annotations; medians of three runs, as reported with these changes), `spec42 check` went from
+  116 s to 58 s and from 7.6 GiB to 5.0 GiB peak on the first, and from 37 s to 19 s and from 2.5
+  GiB to 1.7 GiB on the second. Looking up a constraint's or case's expression on a workspace of
+  131,072 constraints went from 69 s to 26 s, and `model-export` with 32,768 annotations from 160 s
+  to 94 s. The diagnostics, the export and the diagram products are unchanged. A worker pool for
+  parsing now starts with the `spec42` binary; if it cannot start, `spec42` exits with code 2.
+- **Doc42 Viewer.** **Open Doc42 Viewer** in ModelApps opens one fixed viewer tab with a compact
+  toolbar: it previews the first document and switches between documents, shows building and stale
+  states only when needed, and keeps the previous PDF while regenerating. You can navigate between the
+  PDF and the SysML, KerML or prose source it was generated from. With a Doc42 that supports native watching, the PDF also updates from
+  unsaved project model and prose buffers; with Doc42 0.8.x it previews saved files.
+- **Platform-specific VS Code packages are published automatically.** The release builds a
+  package per platform (Windows x64, Linux x64, macOS Intel and macOS Apple Silicon), checks each
+  one's contents, and publishes them to the Visual Studio Marketplace and Open VSX by trusted
+  publishing, so each package carries only its own server binary.
+- Update the zip dependency to 9.10.0. The macOS check in CI runs on `macos-15`.
+
+## [0.66.0]
+
+- **Upgrade notes.** Diagram products stay at schema 15 and the generator ABI is unchanged, so
+  generator plugins need no rebuild. Model export is still schema 2, but `projection.connectors`
+  now also lists each `bind` statement with the kind `binding`: a consumer that treats every
+  connector as a wire must skip those. The bundled standard library is the OMG SysML v2
+  **2026-05** release.
+- **A release of bug fixes and robustness.** The parser is 0.63.1 and the OMG release is
+  2026-05. Both give the same diagnostics on the OMG example corpus as before, and the
+  remaining corpus findings are recorded with their reasons.
+- **Create View in VS Code.** The server now advertises the Create View code action kind, so the
+  editor no longer filters the action out before it reaches the server. **Create View...** was
+  silent on parts and part definitions in 0.65.0 for this reason.
+- **Rename and find references** follow a feature through a dotted chain (`a.b.c`) and through
+  the prefixes of a qualified name (`Pkg::Type::member`), and pass-through hops no longer appear
+  as relationships of the element they pass through.
+- **Model export** lists `bind` statements as `binding` connectors, and requirements, concerns
+  and `satisfy` members declared in the body of an occurrence definition or an item definition
+  are no longer dropped.
+- **Fewer false diagnostics.** Every kind of action is accepted as the target of `perform` and
+  of a succession, an unnamed state that redefines an inherited state is accepted, and products
+  and quotients of quantities evaluate, with the units combined (`[m] * [m]` is `[m^2]`). A
+  quantity written with a compound unit, such as `18 * 1 [J / K]` or `9.81 [m / s ^ 2]`, keeps
+  its unit through arithmetic, so a value written as an expression over such quantities has a
+  number. A prefixed unit such as `[kilo * ohm]` is still not evaluated.
+- **Diagrams.** The implicit conjugated port definition of a port definition is no longer drawn
+  beside it in a General View. A Sequence View projects only its lifelines, their events and
+  its messages instead of everything their types contain, so its product no longer grows with
+  how deeply those types nest: a scenario whose lifelines are typed four levels deep went from
+  11,741 to 85 nodes and from 727 ms to 8 ms to project.
+- **Performance.** Looking up a feature's cross feature and checking a document's conformance
+  rules read the entries they need instead of scanning the whole model, so diagnostics on a
+  workspace of thousands of documents are much faster. Symbol tables are shared between
+  requests, and interned names are found through a hash index.
+- **Libraries declared in `spec42.toml`.** The editor now watches the library folders a project
+  declares, so a library that changes, or that appears after the project is open, refreshes the
+  model without reopening the folder. The new command `spec42 project-library-paths DIR` reports
+  those folders as JSON, including ones that do not exist yet, so an integration can watch them.
+- **Doc42 preview.** Doc42 can refresh its PDF beside the SysML editor as project files and
+  declared libraries change, and the preview toolbar switches between documents. The guide no
+  longer describes how to use Doc42: that now lives only in the Doc42 documentation.
+- Syntax highlighting keeps working while the workspace rebuilds instead of refusing requests.
+- Update wasmtime to 51.0.2 for RUSTSEC-2026-0691, 0692 and 0693, and update the serde and
+  walkdir dependencies.
+
+## [0.65.1]
+
+- Embed domain libraries 0.12.1, including the thermal package and the typed verification sampling column.
+- Point the examples at the drone modelling demonstration.
+- Update the SHA-2 and WebAssembly tooling dependencies.
+
+## [0.65.0]
+
+- **Upgrade notes.** Diagram products now use schema 15. Update consumers that read diagram
+  JSON and rebuild WebAssembly generator plugins against the 0.65.0 generator protocol. The
+  ABI number is still 7 and the compatibility token is now `0x9dda519780e072d4`. Model export
+  still uses schema 2. Language clients that called `spec42/editRequirementDocumentation` or
+  `spec42/editTableAttribute` use `spec42/modelEdit` instead, and element table rows no longer
+  carry `editableAttributeColumns`. The bundled domain libraries are 0.10.0: migrate legacy
+  table annotations to its document vocabulary, or pin the previous domain library.
+- **Views follow the SysML `render` selection.** A view's rendering, including an inherited
+  one, chooses how it is drawn: element tables with column views, requirement traceability
+  edges, relationship matrices, tree and textual notation, and interconnection notation for a
+  compatible General View. An unsupported pairing gets a drawing diagnostic. The renderings
+  for satisfaction, verification and derivation matrices ship as the bundled **Spec42 view
+  renderings** library.
+- **Requirements tables and matrices.** Table cells show every attribute value, including
+  inherited and computed ones. A requirement that documents nothing itself shows its
+  definition's documentation, rows follow the order of the model, and the Identifier column
+  is left out when no requirement has a short name. Satisfaction matrices list every exposed
+  requirement and candidate element, and their legend names which end the rows hold.
+- **General Views.** Packages are drawn as folders holding their members, so views that
+  expose packages are no longer nearly empty. Elements that are not nested in one another,
+  such as a specialization tree, are laid out left to right. Use cases are drawn in their
+  standard notation: stick-figure actors, the subject and objective, and labelled include
+  arrows. Satisfy and other relationship usages no longer appear as unnamed boxes when their
+  ends are collapsed.
+- **Create View.** **Create View...** declares a standard view of the package, part, state,
+  action or use case at the cursor, from anywhere in its declaration or body and for nested
+  usages too, and opens it. A model without views opens on these suggestions. The Views pane
+  lists views typed by a non-standard view definition with the reason they cannot be drawn.
+- **The Views pane is read-only.** Diagrams, tables and matrices show the model; the SysML text
+  is the one place it is edited. `spec42 diagram --default` still renders a document's default
+  General View.
+- **Completion.** After `:`, `:>` or `redefines`, completion offers only the definitions or
+  usages that fit the declaration's keyword. Items say where they come from (a file, the
+  domain or rendering libraries, or the standard library) and are ordered workspace first.
+  Choosing a package writes `Package::` and opens its members, offering only what the
+  qualified name can reach. When nothing fits, completion offers to create the missing
+  definition just above the element that uses it.
+- **Computed values.** Evaluated expression values and implicit types show inline, each with
+  its own setting. The Feature Inspector lists the values a part inherits, such as a rolled-up
+  mass.
+- **Diagnostics.** Unresolved references name their target, and value mismatches show the
+  actual and expected types.
+- **Language support.** The forms parsed by sysml-v2-parser 0.62.0 are accepted, including
+  n-ary connect statements, KerML connectors and successions with body-owned ends, nested
+  packages in behaviour and part bodies, structure usages in states, and shared members in
+  views. KerML connectors and bare connect statements keep their authored visibility. An
+  interconnection view that exposes an interface definition draws its end ports and flows.
+- **Performance.** Diagram projection, layout and drawing no longer rescan the whole view for
+  each element, so large views open and redraw markedly faster.
+- **Marketplace.** The VS Code extension is now called "Spec42 – SysML v2 Editor & Diagrams".
+
+## [0.64.0]
+
+- **Quantities and units.** Units are evaluated by the unit they resolve to, so aliases
+  such as `[SI::kg]` and `[SI::kilogram]` are the same unit in arithmetic and comparisons,
+  and a local name that hides a unit is no longer taken for it. Operators that combine
+  incompatible quantity dimensions are reported, and so is a measured quantity bound to a
+  scalar feature. The standard Celsius unit is accepted on Celsius temperature values, and
+  volts no longer raise a false dimension warning on electric potential differences.
+- **Modeling.** Part and constraint usages in state bodies resolve and are validated.
+  Attribute values are accepted as flow and message payloads. State definitions no longer
+  report a missing initial transition, which SysML v2 leaves optional.
+- **Diagnostics.** A failed required constraint names its enclosing requirement, and the
+  constraint when it has a name.
+- **Doc42 in the editor.** The ModelApps sidebar section installs Doc42, finds the document
+  views in the workspace, builds one or all of them, and previews the PDFs with continuous
+  scrolling, Fit Page and zoom. It checks and saves the workstation's Elan8 API token, shows
+  whether Doc42 access is verified, and links to the Elan8 plans.
+- **Conformance.** The nightly job reports diagnostics on the pinned OMG SysML v2 corpus per
+  corpus and code, and fails on any change from the committed baseline.
+
+## [0.63.0]
+
+- **Upgrade notes.** Diagram products now use schema 13. Update consumers that read
+  diagram JSON and rebuild WebAssembly generator plugins against the 0.63.0 generator
+  protocol. The ABI number is still 7 and the compatibility token is now
+  `0x120f57825dc9bd06`. Model export uses schema 2.
+- **Model export.** Named connector end ports retain their resolved paths. Inherited
+  roll-ups evaluate in each usage's context, and a non-constant result can list each
+  unbound attribute by its authored name and effective feature token.
+- **Modeling.** Port usages support event occurrence members and resolve their authored
+  references. Explicit `while`, `loop`, and `for` body actions retain their declarations
+  and owned members, including declared parameter uniqueness.
+- **Diagrams.** General Views display the authored expression for anonymous required
+  constraints. Interconnection tooltips show declared port multiplicities. State and
+  action diagrams place unpositioned edge labels along longer route segments.
+- **Dependencies.** Updated Wasmtime to 51.0.0 along with other Rust dependencies.
+
+## [0.62.0]
+
+- **Connection and reference modeling.** Connection definitions support action, state,
+  exhibit state, calculation, constraint and perform members. Connection usages preserve a
+  multiplicity after redefinition, as in `connection c :>> lines[3]`. Parser v0.61.0
+  preserves reference subsetting across more usage kinds.
+- **Model export.** Item definitions retain their `abstract` and `variation` modifiers.
+- **Bundled domain library 0.9.0.** Adds translational and rotational mechanics parts,
+  permanent-magnet and brushless DC motors, and a stepper motor. The bundled teaching examples
+  match the current upstream revision.
+- **User guides.** The versioned documentation has clearer setup and workflow guides,
+  and a CLI reference covering local commands and CI use.
+- **Dependency updates.** Wasmtime 50.0.3 includes upstream security fixes, and the Rust
+  `url` dependency is updated to 2.5.9 in the main, fuzz and Zed lockfiles.
+- **Compatibility.** The semantic contract remains `state-trigger-labels-v74`, diagram
+  products use schema 12, model export uses schema 2, and generators use ABI 7. Doc42 0.8.1
+  embeds domain library 0.6.0. For models you plan to use in both tools, use vocabulary
+  available in both bundles.
+
+## [0.61.1] - 2026-11-17
+
+- **Upgrade notes.** No contract, schema or ABI changes: the semantic contract stays
+  `state-trigger-labels-v74`, diagram products stay schema 12, model export schema 2 and the
+  generator ABI version 7.
+
+- **Named accept payloads now resolve in transition guards and effects.** In
+  `transition t first a accept command : Command if command.enabled then b;`, the guard reported
+  `unresolved_reference` for `command.enabled` even though the payload type was known. Attributes
+  of the payload, including inherited and nested ones, now resolve; misspelled names are still
+  reported. This also removes the same false warning from the SysML v2 Annex A simple vehicle model.
+
+## [0.61.0] - 2026-11-16
+
+- **Upgrade notes.** No contract, schema or ABI changes: the semantic contract stays
+  `state-trigger-labels-v74`, diagram products stay schema 12, model export schema 2 and the
+  generator ABI version 7. Building from source uses Rust 1.100.0, pinned in
+  `rust-toolchain.toml`.
+
+- **Diagram views no longer run out of memory on enumerations.** A view whose elements have an
+  enumeration-typed or self-typed feature showed every ordering of the values, so an enumeration
+  with eight values could exhaust memory. Each value or recursive feature is now shown once.
+
+- **Versioned user guides.** Each stable release publishes searchable user guides for its version.
+  Help in the extension opens the guide that matches the installed release, with direct links to
+  getting started and troubleshooting.
+
+- **Domain library 0.6.0 is bundled**, with diagram depth and verdict-file metadata in its
+  vocabulary.
+
+- **Published models expose behaviour.** The published model gives state machines without
+  requiring a state-transition view, the steps of an action with the expressions they settle,
+  send steps (including a no-argument constructor as the signal), and canonical directional
+  binding occurrence paths.
+
+- **Dependency updates**, including `sha2` 0.11, `syn` 3, `quick-xml` 0.42 and `ts-rs` 12. Digests,
+  generated TypeScript bindings and published identities are unchanged.
+
 ## [0.60.2] - 2026-11-10
 
 - **Upgrade notes.** Project settings now live in `spec42.toml`; Spec42 no longer reads

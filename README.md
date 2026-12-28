@@ -12,6 +12,9 @@ Spec42 is open, local-first tooling for [SysML v2](https://www.omg.org/sysml/sys
 
 ## Why Spec42
 
+**[User documentation](https://elan8.github.io/spec42/)** — getting started, features,
+project setup and troubleshooting, with a version selector for published releases.
+
 One analysis engine backs the editor, the CLI, GitHub Actions, generators and assistant
 integrations, so what you see while modeling is what CI checks. The language server, standard
 library and Elan8 domain libraries ship with Spec42: it works offline, and your models stay in your
@@ -67,7 +70,7 @@ own repositories.
 
 ## Get started
 
-1. Install **[SysML v2 Editor](https://marketplace.visualstudio.com/items?itemName=Elan8.spec42)** from the VS Code Marketplace.
+1. Install **[Spec42 – SysML v2 Editor & Diagrams](https://marketplace.visualstudio.com/items?itemName=Elan8.spec42)** from the VS Code Marketplace.
 2. Open a `.sysml` / `.kerml` file, or try the bundled **timer** example from the Spec42 sidebar.
 3. Follow the full walkthrough in **[Getting Started](docs/user/GETTING-STARTED.md)**.
 

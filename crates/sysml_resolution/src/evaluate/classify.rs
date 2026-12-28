@@ -1,7 +1,7 @@
 //! Phase 5: classifying an authored expression into the shape evaluation folds.
 
 use sysml_v2_parser::{
-    ast::{BinaryOperator, Expression, UnaryOperator},
+    ast::{BinaryOperator, Expression, TypeCheckKind, UnaryOperator},
     ParsedDocument,
 };
 
@@ -9,6 +9,7 @@ use crate::evaluate::fold::CallTarget;
 use crate::evaluate::fold::{
     eval_node_is_pure_literal, fold_eval_node, literal_expression_value, EvalNode, EvalOperand,
 };
+use crate::evaluate::UnitBindings;
 use crate::lower::facts::{AuthoredExpression, ExpressionGrammar, FilterPredicate};
 use crate::lower::storage::ParsedSources;
 use crate::model::EvaluatedValue;
@@ -159,6 +160,13 @@ pub(crate) fn classify_constraint_node(
             let operand = classify_constraint_node(parsed, &operand.value, ordinal)?;
             Some(EvalNode::Unary(op.clone(), Box::new(operand)))
         }
+        // The operand-less `@Type` metadata classification has no evaluation; it stays an
+        // unsupported node, as it was before the parser spelled it as a `TypeCheck`.
+        Expression::TypeCheck {
+            kind: TypeCheckKind::At,
+            operand: None,
+            ..
+        } => None,
         Expression::TypeCheck { operand, .. } => {
             let mut children = Vec::with_capacity(1);
             if let Some(operand) = operand {
@@ -189,7 +197,12 @@ pub(crate) fn classify_filter_predicate(
 ) -> FilterPredicate {
     match node {
         Expression::LiteralBoolean(value) => FilterPredicate::Boolean(*value),
-        Expression::Classification { .. } => {
+        // `@Type`: the operand-less classification test a filter condition spells.
+        Expression::TypeCheck {
+            kind: TypeCheckKind::At,
+            operand: None,
+            ..
+        } => {
             let ordinal = *metadata_ordinal;
             *metadata_ordinal = metadata_ordinal.saturating_add(1);
             FilterPredicate::Metadata(ordinal)
@@ -229,10 +242,7 @@ pub(crate) fn classify_filter_predicate(
     }
 }
 
-/// Recursively builds the `EvalNode` mirror for a calc-body expression, mirroring
-/// `lower_calc_expression`'s supported shapes: no comparison-operator support (calc bodies stay
-/// comparison-free, per slice 1), plus slice 4's arithmetic `BinaryOp` (`Add`/`Sub`/`Mul`/`Div`/
-/// `Mod`) support.
+/// Recursively classifies a calculation expression using the authored operand order.
 pub(crate) fn classify_calc_node(
     parsed: &ParsedDocument,
     node: &Expression,
@@ -300,6 +310,17 @@ pub(crate) fn classify_calc_node(
                 Box::new(right),
             ))
         }
+        Expression::BinaryOp { op, left, right }
+            if is_comparison_operator(op) || is_logical_operator(op) =>
+        {
+            let left = Box::new(classify_calc_node(parsed, &left.value, ordinal)?);
+            let right = Box::new(classify_calc_node(parsed, &right.value, ordinal)?);
+            if is_comparison_operator(op) {
+                Some(EvalNode::Comparison(op.clone(), left, right))
+            } else {
+                Some(EvalNode::Logical(op.clone(), left, right))
+            }
+        }
         Expression::Invocation { callee, args } => {
             let mut children = Vec::with_capacity(args.len());
             for arg in args {
@@ -337,6 +358,13 @@ pub(crate) fn classify_calc_node(
             let operand = classify_calc_node(parsed, &operand.value, ordinal)?;
             Some(EvalNode::Unary(op.clone(), Box::new(operand)))
         }
+        // The operand-less `@Type` metadata classification has no evaluation; it stays an
+        // unsupported node, as it was before the parser spelled it as a `TypeCheck`.
+        Expression::TypeCheck {
+            kind: TypeCheckKind::At,
+            operand: None,
+            ..
+        } => None,
         Expression::TypeCheck { operand, .. } => {
             let mut children = Vec::with_capacity(1);
             if let Some(operand) = operand {
@@ -372,11 +400,12 @@ pub(crate) fn classify_calc_node(
 pub(crate) fn classify_authored(
     sources: &ParsedSources,
     expression: &AuthoredExpression,
+    units: &UnitBindings,
 ) -> ExpressionEvalShape {
     let Some(parsed) = sources.parsed(expression.document) else {
         return ExpressionEvalShape::Unsupported;
     };
-    classify_expression(parsed, expression)
+    classify_expression(parsed, expression, units)
 }
 
 /// Classifies an expression exactly along `lower_constraint_expression`/`lower_calc_expression`'s
@@ -391,9 +420,13 @@ pub(crate) fn classify_authored(
 pub(crate) fn classify_expression(
     parsed: &ParsedDocument,
     expression: &AuthoredExpression,
+    units: &UnitBindings,
 ) -> ExpressionEvalShape {
     let mut ordinal = expression.operand_start;
-    let classified = classify_authored_node(parsed, expression, &mut ordinal);
+    let mut classified = classify_authored_node(parsed, expression, &mut ordinal);
+    if let Some(tree) = &mut classified {
+        units.bind(tree, expression.document);
+    }
     match classified {
         None => ExpressionEvalShape::Unsupported,
         Some(tree) if eval_node_is_pure_literal(&tree) => {

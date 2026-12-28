@@ -92,6 +92,9 @@ function inertController(target: HTMLElement, disclosure: DisclosureState, messa
   };
 }
 
+/** The view kinds whose nodes a reader can drag into place. */
+const MOVABLE_VIEWS = new Set(["general-view", "interconnection-view", "action-flow-view", "state-transition-view"]);
+
 function nodeById(prepared: PreparedView, id: string): PreparedNode | undefined {
   return prepared.nodes.find((node) => node.id === id);
 }
@@ -198,6 +201,64 @@ async function renderNativeSvgView(
     }
     mountedSvg = svgNode;
     destroyTooltips = installNativeSvgTooltips(target, theme);
+    if (options.onNodeMove && MOVABLE_VIEWS.has(prepared.view)) {
+      installNodeDrag(svgNode, rootNode);
+    }
+  };
+
+  /** Whether the last pointer press dragged a node, so the click it ends opens nothing. */
+  let draggedNode = false;
+
+  /**
+   * Drag the nodes of a view that takes manual positions: the node and the nodes drawn inside it follow the pointer, and
+   * dropping reports the move in diagram units. Captured before the zoom behaviour so a press on
+   * a node drags it instead of panning the view.
+   */
+  const installNodeDrag = (svgNode: SVGSVGElement, rootNode: SVGGElement): void => {
+    const inside = (id: string): string[] => {
+      // A general view nests a node in its owner; an interconnection view in its container part.
+      const owned = prepared.nodes.filter((node) => {
+        const attributes = (node as { attributes?: { owner?: unknown; containerId?: unknown } }).attributes;
+        // As layout reads it: the container when one is named, else the owner.
+        const container = typeof attributes?.containerId === "string" && attributes.containerId !== "" ? attributes.containerId : undefined;
+        const owner = typeof attributes?.owner === "number" ? `n:${attributes.owner}`
+          : typeof attributes?.owner === "string" && attributes.owner !== "" ? attributes.owner : undefined;
+        return (container ?? owner) === id;
+      }).map((node) => node.id);
+      return [id, ...owned.flatMap(inside)];
+    };
+    svgNode.addEventListener("mousedown", (event) => {
+      draggedNode = false;
+      const origin = event.target instanceof Element ? event.target : null;
+      const group = origin?.closest<SVGGElement>("[data-node-id]");
+      if (event.button !== 0 || !group || origin?.closest(".sysml-disclosure, .general-node-toggle")) return;
+      if (options.canMoveNode && !options.canMoveNode(group.getAttribute("data-node-id") ?? "")) return;
+      event.stopPropagation();
+      const id = group.getAttribute("data-node-id") ?? "";
+      const groups = inside(id).flatMap((node) =>
+        Array.from(rootNode.querySelectorAll<SVGGElement>(`[data-node-id="${node}"]`)));
+      const scale = d3.zoomTransform(svgNode).k || 1;
+      const start = { x: event.clientX, y: event.clientY };
+      let delta = { dx: 0, dy: 0 };
+      const move = (moved: MouseEvent): void => {
+        // Released outside the view, where no mouseup reached it.
+        if (moved.buttons === 0) {
+          drop();
+          return;
+        }
+        delta = { dx: (moved.clientX - start.x) / scale, dy: (moved.clientY - start.y) / scale };
+        if (!draggedNode && Math.hypot(moved.clientX - start.x, moved.clientY - start.y) < 4) return;
+        draggedNode = true;
+        for (const element of groups) element.setAttribute("transform", `translate(${delta.dx},${delta.dy})`);
+      };
+      const drop = (): void => {
+        window.removeEventListener("mousemove", move);
+        window.removeEventListener("mouseup", drop);
+        if (draggedNode) options.onNodeMove?.(id, delta.dx, delta.dy);
+      };
+      window.addEventListener("mousemove", move);
+      window.addEventListener("mouseup", drop);
+    }, true);
   };
 
   const redraw = async (
@@ -282,6 +343,10 @@ async function renderNativeSvgView(
       return;
     }
     if (!(event instanceof MouseEvent)) return;
+    if (draggedNode) {
+      draggedNode = false;
+      return;
+    }
     const nodeGroup = origin.closest<SVGGElement>("[data-node-id]");
     if (!nodeGroup || origin.closest(".sysml-disclosure")) return;
     const node = nodeById(prepared, nodeGroup.getAttribute("data-node-id") ?? "");
